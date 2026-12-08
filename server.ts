@@ -1,9 +1,12 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { readFile, statfs } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, readFile, rm, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
+import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { parseArgs } from "node:util";
+import { getHeapStatistics } from "node:v8";
 
 // Listen on loopback by default, so a local run does not show the environment to the network. The Docker image sets HOST=0.0.0.0.
 const host = process.env.HOST ?? "127.0.0.1";
@@ -22,6 +25,10 @@ const REDACTED = "[redacted]";
 
 // Separates the keys of sysdump from other uses of the same password.
 const KEY_SALT = "sysdump-v1";
+
+// The server reads the Linux system files, such as /proc/self/status, below this directory.
+// The tests set it to a directory of example files, so that the Linux parsers also run on macOS.
+const SYSTEM_ROOT = process.env.SYSDUMP_FS_ROOT ?? "";
 
 // Increase this number when a key of the JSON output gets a new name or a new meaning.
 const JSON_SCHEMA_VERSION = 1;
@@ -181,6 +188,8 @@ interface RouteContext {
   response: ServerResponse;
   /** The request URL. The origin is a placeholder, because a route uses only the path and the query. */
   url: URL;
+  /** The position of the request in the requests of this instance. The first request has the number 1. */
+  requestNumber: number;
 }
 
 /** Sends the response of one GET route. The server calls a route only for a client with a session. */
@@ -195,6 +204,15 @@ const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
 // Reads the password before the server takes requests, and removes it from the data that the page shows.
 const credentials = loadCredentials();
 
+// The identity of this process. A platform that starts a second instance gives a different ID and a lower request count.
+const instance = {
+  id: randomBytes(6).toString("hex"),
+  startedAt: Date.now() - process.uptime() * 1000,
+  listeningAt: 0,
+  firstRequestAt: 0,
+  requestCount: 0,
+};
+
 // The count of the sign-in attempts in the current window.
 const attempts = { count: 0, windowStart: 0 };
 
@@ -204,6 +222,12 @@ const assets = await loadAssets();
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? "/", "http://localhost");
   const path = url.pathname;
+
+  instance.requestCount += 1;
+  instance.firstRequestAt ||= Date.now();
+
+  // Keep the number of this request, because a request that comes during an await increases the count.
+  const requestNumber = instance.requestCount;
 
   Object.entries(SECURITY_HEADERS).forEach(([name, value]) => response.setHeader(name, value));
 
@@ -239,7 +263,7 @@ const server = createServer(async (request, response) => {
   }
 
   try {
-    await route({ request, response, url });
+    await route({ request, response, url, requestNumber });
   } catch (error) {
     console.error(error);
     response.writeHead(500, { "content-type": "text/plain" }).end("Cannot collect the system data\n");
@@ -247,6 +271,7 @@ const server = createServer(async (request, response) => {
 });
 
 server.listen(port, host, () => {
+  instance.listeningAt = Date.now();
   console.log(`sysdump is listening on http://${host}:${port}`);
 });
 
@@ -750,7 +775,7 @@ async function fetchText(url: string, userAgent?: string): Promise<string> {
  * @returns A promise that resolves after the response ends.
  *
  * @example
- * await sendSnapshot({ request, response, url });
+ * await sendSnapshot({ request, response, url, requestNumber });
  */
 async function sendSnapshot(context: RouteContext): Promise<void> {
   const accept = context.request.headers.accept ?? "";
@@ -761,7 +786,7 @@ async function sendSnapshot(context: RouteContext): Promise<void> {
     return;
   }
 
-  const snapshot = await collectSystemSnapshot();
+  const snapshot = await collectSystemSnapshot(context.requestNumber);
   const html = renderPage(buildSections(context.request.headers, snapshot), snapshot);
 
   context.response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
@@ -774,10 +799,10 @@ async function sendSnapshot(context: RouteContext): Promise<void> {
  * @returns A promise that resolves after the response ends.
  *
  * @example
- * await sendJson({ request, response, url });
+ * await sendJson({ request, response, url, requestNumber });
  */
-async function sendJson({ request, response }: RouteContext): Promise<void> {
-  const snapshot = await collectSystemSnapshot();
+async function sendJson({ request, response, requestNumber }: RouteContext): Promise<void> {
+  const snapshot = await collectSystemSnapshot(requestNumber);
   const body = toJsonSnapshot(buildSections(request.headers, snapshot), snapshot);
 
   response.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(`${JSON.stringify(body, null, 2)}\n`);
@@ -827,7 +852,8 @@ function toJsonValue(row: Row): JsonValue {
     return null;
   }
 
-  return row.raw ?? row.value;
+  // A raw value of `null` is data: it says that no limit applies or that the host has no such program.
+  return row.raw !== undefined ? row.raw : row.value;
 }
 
 /**
@@ -882,7 +908,7 @@ function toCamelCase(label: string): string {
  * @returns The sections.
  *
  * @example
- * const sections = buildSections(request.headers, await collectSystemSnapshot());
+ * const sections = buildSections(request.headers, await collectSystemSnapshot(1));
  */
 function buildSections(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): Section[] {
   const headerRows: Row[] = Object.entries(headers)
@@ -892,15 +918,20 @@ function buildSections(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): 
   return [
     { id: "headers", title: "Headers", keyLabel: "Header", rows: headerRows, mono: true },
     { id: "env", title: "Environment", keyLabel: "Variable", rows: snapshot.env, mono: true },
+    { id: "instance", title: "Instance", keyLabel: "Field", rows: snapshot.instance, mono: false },
     { id: "os", title: "OS", keyLabel: "Field", rows: snapshot.os, mono: false },
     { id: "kernel", title: "Kernel", keyLabel: "Field", rows: snapshot.uname, mono: false },
     { id: "cpu", title: "CPU", keyLabel: "CPU", rows: snapshot.cpu.cores, mono: true },
     { id: "memory", title: "Memory", keyLabel: "Measure", rows: snapshot.memory, mono: false },
-    { id: "disk", title: "Disk", keyLabel: "Path", rows: snapshot.disk, mono: true },
-    { id: "limits", title: "Limits", keyLabel: "Measure", rows: snapshot.limits, mono: false },
+    { id: "filesystem", title: "Filesystem", keyLabel: "Path", rows: snapshot.filesystem, mono: true },
+    { id: "container", title: "Container", keyLabel: "Field", rows: snapshot.container, mono: false },
+    { id: "security", title: "Security", keyLabel: "Field", rows: snapshot.security, mono: false },
     { id: "network", title: "Network", keyLabel: "Interface", rows: snapshot.network, mono: true },
+    { id: "clock", title: "Clock", keyLabel: "Field", rows: snapshot.clock, mono: false },
     { id: "process", title: "Process", keyLabel: "Field", rows: snapshot.process, mono: false },
+    { id: "runtime", title: "Runtime", keyLabel: "Field", rows: snapshot.runtime, mono: false },
     { id: "versions", title: "Versions", keyLabel: "Component", rows: snapshot.versions, mono: true },
+    { id: "binaries", title: "Binaries", keyLabel: "Program", rows: snapshot.binaries, mono: true },
   ];
 }
 
@@ -1085,15 +1116,10 @@ interface Row {
   isAbsent?: boolean;
 }
 
-/** The content of one system file. `content` is `null` when the file cannot be read. */
-interface RawFile {
-  path: string;
-  content: string | null;
-}
-
 /** All system data that one request collects. */
 interface SystemSnapshot {
   collectedAt: string;
+  instance: Row[];
   os: Row[];
   uname: Row[];
   cpu: {
@@ -1104,11 +1130,15 @@ interface SystemSnapshot {
   };
   memory: Row[];
   memoryTotal: number;
-  disk: Row[];
-  limits: Row[];
+  filesystem: Row[];
+  container: Row[];
+  security: Row[];
   network: Row[];
+  clock: Row[];
   process: Row[];
+  runtime: Row[];
   versions: Row[];
+  binaries: Row[];
   env: Row[];
 }
 
@@ -1116,19 +1146,21 @@ interface SystemSnapshot {
  * Collects the host, process, and environment data for the current request.
  * The environment values are not redacted, but `hidePassword` removed the password of the page at the start.
  *
+ * @param requestNumber The position of the current request in the requests of this instance. The first request has the number 1.
  * @returns The system snapshot.
  *
  * @example
- * const snapshot = await collectSystemSnapshot();
+ * const snapshot = await collectSystemSnapshot(1);
  * console.log(snapshot.cpu.model);
  */
-async function collectSystemSnapshot(): Promise<SystemSnapshot> {
+async function collectSystemSnapshot(requestNumber: number): Promise<SystemSnapshot> {
   const cpus = os.cpus();
-  const files = await Promise.all(RAW_FILE_PATHS.map(readRawFile));
+  const [osRows, filesystem, container, security, runtime, binaries] = await Promise.all([getOs(), getFilesystem(), getContainer(), getSecurity(), getRuntime(), getBinaries()]);
 
   return {
     collectedAt: new Date().toISOString(),
-    os: await getOs(files),
+    instance: getInstance(requestNumber),
+    os: osRows,
     uname: getUname(),
     cpu: {
       model: cpus[0]?.model ?? "unknown",
@@ -1141,11 +1173,15 @@ async function collectSystemSnapshot(): Promise<SystemSnapshot> {
     },
     memory: getMemory(),
     memoryTotal: os.totalmem(),
-    disk: await getDisk(),
-    limits: getLimits(files),
+    filesystem,
+    container,
+    security,
     network: getNetwork(),
+    clock: getClock(),
     process: getProcess(),
+    runtime,
     versions: toRows(process.versions),
+    binaries,
     env: toRows(process.env),
   };
 }
@@ -1225,15 +1261,62 @@ function formatCount(count: number): string {
   return count.toLocaleString("en-US", { maximumFractionDigits: 3 });
 }
 
-// The OS and limit sections read these files. The files exist only on Linux hosts.
-const RAW_FILE_PATHS = ["/etc/os-release", "/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/memory.max"];
-
-async function readRawFile(path: string): Promise<RawFile> {
+/**
+ * Reads a system file, such as a file in `/proc` or `/sys`. These files exist only on Linux.
+ *
+ * @param path The absolute path of the file.
+ * @returns The content with no space at the ends, or `null` if the host does not have the file or the process cannot read it.
+ *
+ * @example
+ * const status = await readSystemFile("/proc/self/status");
+ */
+async function readSystemFile(path: string): Promise<string | null> {
   try {
-    return { path, content: await readFile(path, "utf8") };
+    return (await readFile(`${SYSTEM_ROOT}${path}`, "utf8")).trim();
   } catch {
-    return { path, content: null };
+    return null;
   }
+}
+
+/**
+ * Examines if a system path exists. The function does not read the path, so it also works for a device file.
+ *
+ * @param path The absolute path.
+ * @returns `true` if the path exists.
+ *
+ * @example
+ * const isInDocker = await hasSystemPath("/.dockerenv");
+ */
+async function hasSystemPath(path: string): Promise<boolean> {
+  try {
+    await access(`${SYSTEM_ROOT}${path}`);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns the first of some system files that the process can read.
+ *
+ * @param paths The absolute paths, in the order of preference.
+ * @returns The path and the content of the first file, or `undefined` if the process can read none of them.
+ *
+ * @example
+ * const cpuMax = await readFirstSystemFile(["/sys/fs/cgroup/app/cpu.max", "/sys/fs/cgroup/cpu.max"]);
+ */
+async function readFirstSystemFile(paths: string[]): Promise<{ path: string; content: string } | undefined> {
+  const contents = await Promise.all(paths.map(readSystemFile));
+  const index = contents.findIndex((content) => content !== null);
+  const path = paths[index];
+  const content = contents[index];
+
+  if (path === undefined || content === null || content === undefined) {
+    return undefined;
+  }
+
+  return { path, content };
 }
 
 function toRows(record: Record<string, string | undefined>): Row[] {
@@ -1242,8 +1325,36 @@ function toRows(record: Record<string, string | undefined>): Row[] {
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-async function getOs(files: RawFile[]): Promise<Row[]> {
-  const osRelease = files.find((file) => file.path === "/etc/os-release")?.content;
+/**
+ * Collects the identity and the lifecycle of this instance, so that instance reuse and scale-out show.
+ * A platform that starts a second instance gives a different instance ID and a lower request count.
+ *
+ * @param requestNumber The position of the current request in the requests of this instance.
+ * @returns The rows of the Instance section.
+ *
+ * @example
+ * getInstance(1); // The "Start type" row says that the request is a cold start.
+ */
+function getInstance(requestNumber: number): Row[] {
+  const isColdStart = requestNumber === 1;
+  const startType = isColdStart ? "Cold: this request is the first request of the instance" : `Warm: this request is request ${formatCount(requestNumber)} of the instance`;
+  const firstRequestMs = Math.round(instance.firstRequestAt - instance.startedAt);
+  const listenMs = Math.round(instance.listeningAt - instance.startedAt);
+
+  return [
+    { label: "Instance ID", value: instance.id },
+    { label: "Start type", value: startType, raw: isColdStart ? "cold" : "warm" },
+    { label: "Request count", value: formatCount(requestNumber), raw: requestNumber, hint: "All routes and all clients, since the process start" },
+    { label: "Started at", value: new Date(instance.startedAt).toISOString() },
+    durationRow("Uptime", process.uptime()),
+    { label: "Start duration", value: `${formatCount(listenMs)} ms from the process start to the open port`, raw: listenMs },
+    { label: "First request", value: `${formatCount(firstRequestMs)} ms after the process start`, raw: firstRequestMs },
+    { label: "Hostname", value: os.hostname() },
+  ];
+}
+
+async function getOs(): Promise<Row[]> {
+  const osRelease = await readSystemFile("/etc/os-release");
   const releaseRows = osRelease ? parseOsRelease(osRelease) : await getMacOsRelease();
   const libc = getLibc(process.report.getReport());
 
@@ -1268,20 +1379,20 @@ function parseOsRelease(content: string): Row[] {
     .map((line) => {
       const [key, ...rest] = line.split("=");
 
-      return { label: key ?? "", value: rest.join("=").replace(/^"|"$/g, "") };
+      return { label: key ?? "", key: key ?? "", value: rest.join("=").replace(/^"|"$/g, "") };
     });
 }
 
 async function getMacOsRelease(): Promise<Row[]> {
-  const plist = await readRawFile("/System/Library/CoreServices/SystemVersion.plist");
+  const plist = await readSystemFile("/System/Library/CoreServices/SystemVersion.plist");
 
-  if (!plist.content) {
+  if (!plist) {
     return [];
   }
 
-  const pairs = [...plist.content.matchAll(/<key>(\w+)<\/key>\s*<string>([^<]*)<\/string>/g)];
+  const pairs = [...plist.matchAll(/<key>(\w+)<\/key>\s*<string>([^<]*)<\/string>/g)];
 
-  return pairs.map((match) => ({ label: match[1] ?? "", value: match[2] ?? "" }));
+  return pairs.map((match) => ({ label: match[1] ?? "", key: match[1] ?? "", value: match[2] ?? "" }));
 }
 
 function getLibc(report: object): string | undefined {
@@ -1316,7 +1427,6 @@ function getMemory(): Row[] {
   const total = os.totalmem();
   const free = os.freemem();
   const usage = process.memoryUsage();
-
   const used = total - free;
   const limit = process.constrainedMemory();
 
@@ -1337,38 +1447,439 @@ function getMemory(): Row[] {
   ];
 }
 
-async function getDisk(): Promise<Row[]> {
-  const mounts = ["/", os.tmpdir(), process.cwd()];
-  const stats = await Promise.all(mounts.map(readDiskStats));
+// The names of the filesystem types that `statfs` returns as a number.
+const FILESYSTEM_TYPES: ReadonlyMap<number, string> = new Map([
+  [0x1a, "apfs"],
+  [0x6969, "nfs"],
+  [0x9fa0, "proc"],
+  [0xef53, "ext4"],
+  [0x01021994, "tmpfs"],
+  [0x2fc12fc1, "zfs"],
+  [0x58465342, "xfs"],
+  [0x65735546, "fuse"],
+  [0x73717368, "squashfs"],
+  [0x794c7630, "overlayfs"],
+  [0x9123683e, "btrfs"],
+]);
 
-  return stats.flat();
+/**
+ * Collects the filesystem data: the mount mode of the root, and for each path the result of a test write and the free space.
+ *
+ * @returns The rows of the Filesystem section.
+ *
+ * @example
+ * const rows = await getFilesystem();
+ */
+async function getFilesystem(): Promise<Row[]> {
+  const paths = [...new Set(["/", "/tmp", os.tmpdir(), process.cwd(), os.homedir()])];
+  const [rootMount, ...pathRows] = await Promise.all([getRootMount(), ...paths.map(examinePath)]);
+
+  return [rootMount, ...pathRows];
 }
 
-async function readDiskStats(path: string): Promise<Row[]> {
-  try {
-    const stats = await statfs(path);
-    const total = stats.blocks * stats.bsize;
-    const free = stats.bavail * stats.bsize;
+/**
+ * Reads the mount mode of the root filesystem from `/proc/mounts`.
+ * A test write is not sufficient for this fact, because a write to `/` also fails when the user is not root.
+ *
+ * @returns The "Root mount" row.
+ *
+ * @example
+ * const row = await getRootMount(); // { label: "Root mount", value: "Read-only (overlay)", raw: "ro" }
+ */
+async function getRootMount(): Promise<Row> {
+  const label = "Root mount";
+  const mounts = await readSystemFile("/proc/mounts");
 
-    return [{ label: path, value: `${formatBytes(free)} free of ${formatBytes(total)}` }];
+  if (mounts === null) {
+    return { ...absentRow(label, "/proc/mounts exists only on Linux"), key: "rootMount" };
+  }
+
+  // Each line has the device, the mount point, the type, and the options. The last line for "/" is the mount in use.
+  const [, , type = "", options = ""] = mounts.split("\n").map((line) => line.split(" ")).findLast((fields) => fields[1] === "/") ?? [];
+  const isReadOnly = options.split(",").includes("ro");
+
+  return { label, key: "rootMount", value: `${isReadOnly ? "Read-only" : "Read-write"} (${type})`, raw: isReadOnly ? "ro" : "rw" };
+}
+
+/**
+ * Examines one path: writes a small file and deletes it, and reads the free space.
+ *
+ * @param path The directory to examine.
+ * @returns The row of the path.
+ *
+ * @example
+ * const row = await examinePath("/tmp"); // value: "Writable. 12.30 GiB free of 64.00 GiB (tmpfs)"
+ */
+async function examinePath(path: string): Promise<Row> {
+  const [writeError, space] = await Promise.all([testWrite(path), readSpace(path)]);
+  const writeText = writeError ? `Not writable (${writeError})` : "Writable";
+  const spaceText = space ? `${formatBytes(space.freeBytes)} free of ${formatBytes(space.totalBytes)} (${space.type})` : "Cannot read the free space";
+
+  return {
+    label: path,
+    value: `${writeText}. ${spaceText}`,
+    raw: { isWritable: writeError === undefined, writeError: writeError ?? null, freeBytes: space?.freeBytes ?? null, totalBytes: space?.totalBytes ?? null, type: space?.type ?? null },
+    hint: "A test write of 7 bytes, which the server deletes, gives the write result",
+  };
+}
+
+/**
+ * Writes a small file in a directory and deletes it. The name is random, so that 2 requests at the same time do not use the same file.
+ *
+ * @param directory The directory.
+ * @returns The error code if the write failed, such as `EROFS` or `EACCES`, or `undefined` if the write passed.
+ *
+ * @example
+ * const error = await testWrite("/tmp"); // undefined
+ */
+async function testWrite(directory: string): Promise<string | undefined> {
+  const file = join(directory, `.sysdump-write-test-${randomBytes(6).toString("hex")}`);
+
+  try {
+    // The "wx" flag fails if the file exists, so the test cannot replace a file of the host.
+    await writeFile(file, "sysdump", { flag: "wx" });
+    await rm(file);
+
+    return undefined;
   } catch (error) {
-    return [{ label: path, value: `Cannot read: ${String(error)}` }];
+    return error instanceof Error && "code" in error ? String(error.code) : "unknown error";
   }
 }
 
-function getLimits(files: RawFile[]): Row[] {
-  const cgroupFiles = files.filter((file) => file.path.startsWith("/sys/fs/cgroup/"));
-  const rows = cgroupFiles.map((file) => ({ label: file.path, value: file.content?.trim() ?? "Not available" }));
-  const resources = process.resourceUsage();
+/**
+ * Reads the free space and the type of the filesystem that holds a path.
+ *
+ * @param path The path.
+ * @returns The space that a user with no special rights can use, the total space, and the type, or `undefined` if the call failed.
+ *
+ * @example
+ * const space = await readSpace("/tmp"); // { freeBytes: 13207024435, totalBytes: 68719476736, type: "tmpfs" }
+ */
+async function readSpace(path: string): Promise<{ freeBytes: number; totalBytes: number; type: string } | undefined> {
+  try {
+    const stats = await statfs(path);
+    const type = FILESYSTEM_TYPES.get(stats.type) ?? `type 0x${stats.type.toString(16)}`;
+
+    return { freeBytes: stats.bavail * stats.bsize, totalBytes: stats.blocks * stats.bsize, type };
+  } catch {
+    return undefined;
+  }
+}
+
+const CGROUP_ROOT = "/sys/fs/cgroup";
+
+// A cgroup v1 file with no limit holds a number near 2^63, so a larger value than this number is not a real limit.
+const MAX_REAL_LIMIT_BYTES = 2 ** 60;
+
+/**
+ * Collects the container data: the container marker, the cgroup limits, and the hypervisor hint.
+ *
+ * @returns The rows of the Container section.
+ *
+ * @example
+ * const rows = await getContainer();
+ */
+async function getContainer(): Promise<Row[]> {
+  const [runtime, cgroupRows, hypervisor, init, commandLine] = await Promise.all([
+    getContainerRuntime(),
+    getCgroupRows(),
+    getHypervisor(),
+    readSystemFile("/proc/1/comm"),
+    readSystemFile("/proc/cmdline"),
+  ]);
 
   return [
-    ...rows,
-    { label: "User CPU time", value: `${(resources.userCPUTime / 1000).toFixed(1)} ms` },
-    { label: "System CPU time", value: `${(resources.systemCPUTime / 1000).toFixed(1)} ms` },
-    { label: "Max RSS", value: formatBytes(resources.maxRSS * 1024) },
-    { label: "Voluntary context switches", value: String(resources.voluntaryContextSwitches) },
-    { label: "Involuntary context switches", value: String(resources.involuntaryContextSwitches) },
+    runtime,
+    ...cgroupRows,
+    hypervisor,
+    init === null ? absentRow("PID 1", "/proc/1/comm exists only on Linux") : { label: "PID 1", key: "pid1", value: init },
+    commandLine === null ? absentRow("Kernel command line", "/proc/cmdline exists only on Linux") : { label: "Kernel command line", value: commandLine },
   ];
+}
+
+/**
+ * Finds the container runtime from its marker file or its environment variable.
+ *
+ * @returns The "Container runtime" row.
+ *
+ * @example
+ * const row = await getContainerRuntime(); // { label: "Container runtime", value: "Docker (/.dockerenv exists)", raw: "docker" }
+ */
+async function getContainerRuntime(): Promise<Row> {
+  const label = "Container runtime";
+  const [hasDockerFile, hasPodmanFile] = await Promise.all([hasSystemPath("/.dockerenv"), hasSystemPath("/run/.containerenv")]);
+
+  if (hasDockerFile) {
+    return { label, value: "Docker (/.dockerenv exists)", raw: "docker" };
+  }
+
+  if (hasPodmanFile) {
+    return { label, value: "Podman (/run/.containerenv exists)", raw: "podman" };
+  }
+
+  if (process.env.KUBERNETES_SERVICE_HOST) {
+    return { label, value: "Kubernetes (KUBERNETES_SERVICE_HOST is set)", raw: "kubernetes" };
+  }
+
+  return { label, value: "Not found: no container marker file and no Kubernetes variable", raw: null };
+}
+
+/**
+ * Collects the cgroup version and the limits of the cgroup of this process.
+ *
+ * @returns The cgroup rows. On a host with no cgroup, each row says that the source is not available.
+ *
+ * @example
+ * const rows = await getCgroupRows(); // The "CPU quota" row has the raw value 0.5 for "50000 100000" in cpu.max.
+ */
+async function getCgroupRows(): Promise<Row[]> {
+  const membership = await readSystemFile("/proc/self/cgroup");
+
+  if (membership === null) {
+    const reason = "/proc/self/cgroup exists only on Linux";
+
+    return ["cgroup version", "cgroup path", "CPU quota", "Memory limit", "Memory in use", "Swap limit", "Process limit"].map((label) => absentRow(label, reason));
+  }
+
+  // cgroup v2 has one line that starts with "0::". cgroup v1 has one line for each controller.
+  const unifiedPath = membership.split("\n").find((line) => line.startsWith("0::"))?.slice(3);
+  const isV2 = unifiedPath !== undefined && (await hasSystemPath(`${CGROUP_ROOT}/cgroup.controllers`));
+
+  // Without a cgroup namespace, the files of the process are in the directory of its cgroup path, so that directory comes first.
+  const directories = isV2 ? [`${CGROUP_ROOT}${unifiedPath === "/" ? "" : unifiedPath}`, CGROUP_ROOT] : [CGROUP_ROOT];
+  const pathsOf = (file: string) => [...new Set(directories.map((directory) => `${directory}/${file}`))];
+
+  const [cpu, memory, usage, swap, pids] = await Promise.all(
+    isV2
+      ? [pathsOf("cpu.max"), pathsOf("memory.max"), pathsOf("memory.current"), pathsOf("memory.swap.max"), pathsOf("pids.max")].map(readFirstSystemFile)
+      : [[], pathsOf("memory/memory.limit_in_bytes"), pathsOf("memory/memory.usage_in_bytes"), pathsOf("memory/memory.memsw.limit_in_bytes"), pathsOf("pids/pids.max")].map(readFirstSystemFile),
+  );
+
+  return [
+    { label: "cgroup version", value: isV2 ? "2" : "1", raw: isV2 ? 2 : 1 },
+    { label: "cgroup path", value: isV2 ? (unifiedPath ?? "") : membership.replaceAll("\n", "; ") },
+    isV2 ? cpuQuotaRow(cpu?.content.split(" ")) : cpuQuotaRow(await readV1CpuQuota()),
+    cgroupBytesRow("Memory limit", memory?.content),
+    cgroupBytesRow("Memory in use", usage?.content),
+    cgroupBytesRow("Swap limit", swap?.content),
+    cgroupCountRow("Process limit", pids?.content),
+  ];
+}
+
+/**
+ * Reads the CPU quota and the period of cgroup v1.
+ *
+ * @returns The quota and the period in microseconds as text, or `undefined` if the process cannot read the files.
+ *
+ * @example
+ * const quota = await readV1CpuQuota(); // ["50000", "100000"]
+ */
+async function readV1CpuQuota(): Promise<string[] | undefined> {
+  const [quota, period] = await Promise.all([readSystemFile(`${CGROUP_ROOT}/cpu/cpu.cfs_quota_us`), readSystemFile(`${CGROUP_ROOT}/cpu/cpu.cfs_period_us`)]);
+
+  if (quota === null || period === null) {
+    return undefined;
+  }
+
+  return [quota, period];
+}
+
+/**
+ * Builds the "CPU quota" row from the quota and the period of the cgroup.
+ *
+ * @param fields The quota and the period in microseconds. The quota is `max` (cgroup v2) or `-1` (cgroup v1) when no limit applies.
+ * @returns The row. The raw value is the count of CPUs that the process can use, or `null` for no limit.
+ *
+ * @example
+ * cpuQuotaRow(["50000", "100000"]); // value: "0.50 CPU (50,000 of each 100,000 microseconds)", raw: 0.5
+ */
+function cpuQuotaRow(fields: string[] | undefined): Row {
+  const label = "CPU quota";
+
+  if (!fields) {
+    return absentRow(label, "the cgroup of this process has no CPU quota file");
+  }
+
+  const [quota = "", period = ""] = fields;
+  const hasNoLimit = quota === "max" || Number(quota) <= 0;
+
+  if (hasNoLimit) {
+    return { label, value: "No limit", raw: null };
+  }
+
+  const cpus = Number(quota) / Number(period);
+
+  return { label, value: `${cpus.toFixed(2)} CPU (${formatCount(Number(quota))} of each ${formatCount(Number(period))} microseconds)`, raw: cpus };
+}
+
+/**
+ * Builds a row for a cgroup file that holds a byte count or `max`.
+ *
+ * @param label The label of the row.
+ * @param content The content of the file, or `undefined` if the process cannot read the file.
+ * @returns The row. The raw value is the byte count, or `null` for no limit.
+ *
+ * @example
+ * cgroupBytesRow("Memory limit", "268435456"); // value: "256.00 MiB", raw: 268435456
+ */
+function cgroupBytesRow(label: string, content: string | undefined): Row {
+  if (content === undefined) {
+    return absentRow(label, "the cgroup of this process has no file for this value");
+  }
+
+  const hasNoLimit = content === "max" || Number(content) > MAX_REAL_LIMIT_BYTES;
+
+  if (hasNoLimit) {
+    return { label, value: "No limit", raw: null };
+  }
+
+  return bytesRow(label, Number(content));
+}
+
+/**
+ * Builds a row for a cgroup file that holds a count or `max`.
+ *
+ * @param label The label of the row.
+ * @param content The content of the file, or `undefined` if the process cannot read the file.
+ * @returns The row. The raw value is the count, or `null` for no limit.
+ *
+ * @example
+ * cgroupCountRow("Process limit", "1024"); // value: "1,024", raw: 1024
+ */
+function cgroupCountRow(label: string, content: string | undefined): Row {
+  if (content === undefined) {
+    return absentRow(label, "the cgroup of this process has no file for this value");
+  }
+
+  if (content === "max") {
+    return { label, value: "No limit", raw: null };
+  }
+
+  return { label, value: formatCount(Number(content)), raw: Number(content) };
+}
+
+// gVisor reports this fixed build text in /proc/version for each sandbox.
+const GVISOR_VERSION_TEXT = "Sun Jan 10 15:06:54 PST 2016";
+
+/**
+ * Finds a hint of the hypervisor or the sandbox that runs the host. The result is a hint, because a platform can hide each marker.
+ *
+ * @returns The "Hypervisor hint" row.
+ *
+ * @example
+ * const row = await getHypervisor(); // value: "Firecracker or a different microVM (the kernel command line has virtio_mmio devices)"
+ */
+async function getHypervisor(): Promise<Row> {
+  const label = "Hypervisor hint";
+  const [version, commandLine, vendor, product, xenType, cpuInfo] = await Promise.all(
+    ["/proc/version", "/proc/cmdline", "/sys/class/dmi/id/sys_vendor", "/sys/class/dmi/id/product_name", "/sys/hypervisor/type", "/proc/cpuinfo"].map(readSystemFile),
+  );
+
+  if (version === null) {
+    return absentRow(label, "/proc/version exists only on Linux");
+  }
+
+  if (version.includes(GVISOR_VERSION_TEXT)) {
+    return { label, value: "gVisor (/proc/version has the fixed build text of gVisor)", raw: "gvisor" };
+  }
+
+  if (commandLine?.includes("virtio_mmio.device=")) {
+    return { label, value: "Firecracker or a different microVM (the kernel command line has virtio_mmio devices)", raw: "firecracker" };
+  }
+
+  if (vendor !== null || product !== null) {
+    const name = [vendor, product].filter(Boolean).join(" ");
+
+    return { label, value: `${name} (from /sys/class/dmi/id)`, raw: name };
+  }
+
+  if (xenType !== null) {
+    return { label, value: `${xenType} (from /sys/hypervisor/type)`, raw: xenType };
+  }
+
+  // The x86 kernel sets this CPU flag in a virtual machine. An ARM kernel has no such flag.
+  const hasHypervisorFlag = cpuInfo !== null && /^flags\s*:.*\bhypervisor\b/m.test(cpuInfo);
+
+  if (hasHypervisorFlag) {
+    return { label, value: "A virtual machine of an unknown type (the CPU has the hypervisor flag)", raw: "unknown" };
+  }
+
+  return { label, value: "Not found: /proc and /sys have no hypervisor marker", raw: null };
+}
+
+// The Linux capabilities, in the order of their bit numbers.
+const CAPABILITIES = [
+  "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
+  "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE",
+  "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE",
+  "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF",
+  "CHECKPOINT_RESTORE",
+];
+
+const SECCOMP_MODES: ReadonlyMap<string, string> = new Map([
+  ["0", "Off"],
+  ["1", "Strict"],
+  ["2", "Filter"],
+]);
+
+/**
+ * Collects the security context of the process: the user, seccomp, and the capabilities.
+ *
+ * @returns The rows of the Security section.
+ *
+ * @example
+ * const rows = await getSecurity();
+ */
+async function getSecurity(): Promise<Row[]> {
+  const [status, lsmLabel] = await Promise.all([readSystemFile("/proc/self/status"), readSystemFile("/proc/self/attr/current")]);
+  const fields = new Map(status?.split("\n").map((line): [string, string] => [line.split(":")[0] ?? "", line.slice(line.indexOf(":") + 1).trim()]));
+  const reason = "/proc/self/status exists only on Linux";
+  const seccomp = fields.get("Seccomp");
+  const noNewPrivileges = fields.get("NoNewPrivs");
+
+  // getuid and the other functions do not exist on Windows.
+  const userId = process.getuid?.();
+  const groupId = process.getgid?.();
+  const groups = process.getgroups?.();
+
+  return [
+    userId === undefined ? absentRow("User ID", "this platform has no user ID") : { label: "User ID", value: `${userId}${userId === 0 ? " (root)" : ""}`, raw: userId },
+    groupId === undefined ? absentRow("Group ID", "this platform has no group ID") : { label: "Group ID", value: String(groupId), raw: groupId },
+    groups === undefined ? absentRow("Supplementary groups", "this platform has no group IDs") : { label: "Supplementary groups", value: groups.join(", ") || "None", raw: groups },
+    seccomp === undefined ? absentRow("Seccomp mode", reason) : { label: "Seccomp mode", value: `${SECCOMP_MODES.get(seccomp) ?? "Unknown"} (mode ${seccomp})`, raw: Number(seccomp) },
+    noNewPrivileges === undefined ? absentRow("No new privileges", reason) : { label: "No new privileges", value: noNewPrivileges === "1" ? "On" : "Off", raw: noNewPrivileges === "1" },
+    capabilityRow("Effective capabilities", fields.get("CapEff"), reason),
+    capabilityRow("Permitted capabilities", fields.get("CapPrm"), reason),
+    capabilityRow("Bounding capabilities", fields.get("CapBnd"), reason),
+    lsmLabel === null ? absentRow("Security module label", "/proc/self/attr/current exists only on Linux") : { label: "Security module label", value: lsmLabel.replaceAll("\0", "") },
+  ];
+}
+
+/**
+ * Builds a row for a capability set. The kernel gives the set as a hexadecimal bit mask.
+ *
+ * @param label The label of the row.
+ * @param mask The bit mask from `/proc/self/status`, or `undefined` if the host does not have the file.
+ * @param reason The reason that the page shows when the mask is absent.
+ * @returns The row. The raw value is the list of the capability names.
+ *
+ * @example
+ * capabilityRow("Effective capabilities", "0000000000000401", "..."); // value: "2: CHOWN, NET_BIND_SERVICE", raw: ["CHOWN", "NET_BIND_SERVICE"]
+ */
+function capabilityRow(label: string, mask: string | undefined, reason: string): Row {
+  if (mask === undefined) {
+    return absentRow(label, reason);
+  }
+
+  const bits = BigInt(`0x${mask}`);
+  const names = CAPABILITIES.filter((_name, index) => (bits >> BigInt(index)) & 1n);
+  const hint = `Bit mask 0x${mask}`;
+
+  if (names.length === 0) {
+    return { label, value: "None", raw: names, hint };
+  }
+
+  return { label, value: `${names.length}: ${names.join(", ")}`, raw: names, hint };
 }
 
 function getNetwork(): Row[] {
@@ -1380,8 +1891,34 @@ function getNetwork(): Row[] {
   );
 }
 
+/**
+ * Collects the clock data of the host. The clock skew needs a request to a different host, so a probe measures it on demand.
+ *
+ * @returns The rows of the Clock section.
+ *
+ * @example
+ * const rows = getClock(); // The "UTC offset" row has the raw value 60 for "+01:00".
+ */
+function getClock(): Row[] {
+  const now = new Date();
+  const offsetMinutes = -now.getTimezoneOffset();
+  const sign = offsetMinutes < 0 ? "-" : "+";
+  const hours = String(Math.floor(Math.abs(offsetMinutes) / 60)).padStart(2, "0");
+  const minutes = String(Math.abs(offsetMinutes) % 60).padStart(2, "0");
+  const variable = process.env.TZ;
+
+  return [
+    { label: "Time zone", value: Intl.DateTimeFormat().resolvedOptions().timeZone },
+    { label: "UTC offset", value: `${sign}${hours}:${minutes}`, raw: offsetMinutes, hint: `${offsetMinutes} minutes` },
+    { label: "UTC time", value: now.toISOString() },
+    { label: "Local time", value: now.toString() },
+    variable === undefined ? { label: "TZ variable", key: "tzVariable", value: "Not set: the host default applies", raw: null } : { label: "TZ variable", key: "tzVariable", value: variable },
+  ];
+}
+
 function getProcess(): Row[] {
   const user = os.userInfo();
+  const resources = process.resourceUsage();
 
   return [
     { label: "PID", value: String(process.pid), raw: process.pid },
@@ -1390,12 +1927,113 @@ function getProcess(): Row[] {
     { label: "Shell", value: user.shell ?? "none" },
     { label: "Working directory", value: process.cwd() },
     { label: "Executable", value: process.execPath },
-    { label: "Arguments", value: process.argv.join(" ") },
-    { label: "Exec arguments", value: process.execArgv.join(" ") || "none" },
+    { label: "Arguments", value: process.argv.join(" "), raw: process.argv },
     durationRow("Process uptime", process.uptime()),
     { label: "Process title", value: process.title },
-    { label: "Time zone", value: Intl.DateTimeFormat().resolvedOptions().timeZone },
+    { label: "User CPU time", value: `${(resources.userCPUTime / 1000).toFixed(1)} ms`, raw: resources.userCPUTime / 1000 },
+    { label: "System CPU time", value: `${(resources.systemCPUTime / 1000).toFixed(1)} ms`, raw: resources.systemCPUTime / 1000 },
+    bytesRow("Max RSS", resources.maxRSS * 1024),
+    { label: "Voluntary context switches", value: formatCount(resources.voluntaryContextSwitches), raw: resources.voluntaryContextSwitches },
+    { label: "Involuntary context switches", value: formatCount(resources.involuntaryContextSwitches), raw: resources.involuntaryContextSwitches },
   ];
+}
+
+// The device files and the driver file that show a GPU on Linux.
+const GPU_PATHS = ["/dev/nvidia0", "/dev/nvidiactl", "/proc/driver/nvidia/version", "/dev/dri/renderD128", "/dev/kfd"];
+
+/**
+ * Collects the runtime data of Node.js: the flags, the features, the heap limit, and the GPU.
+ *
+ * @returns The rows of the Runtime section.
+ *
+ * @example
+ * const rows = await getRuntime();
+ */
+async function getRuntime(): Promise<Row[]> {
+  const features = Object.entries(process.features).filter(([, value]) => Boolean(value)).map(([name, value]) => (value === true ? name : `${name}=${String(value)}`));
+  const nodeOptions = process.env.NODE_OPTIONS;
+  const threadPoolSize = process.env.UV_THREADPOOL_SIZE;
+
+  return [
+    { label: "Node.js version", value: process.version },
+    { label: "Release line", value: process.release.lts ? `LTS ${process.release.lts}` : "Not an LTS release", raw: process.release.lts ?? null },
+    { label: "Exec arguments", value: process.execArgv.join(" ") || "None", raw: process.execArgv },
+    nodeOptions ? { label: "NODE_OPTIONS", key: "nodeOptions", value: nodeOptions } : { label: "NODE_OPTIONS", key: "nodeOptions", value: "Not set", raw: null },
+    { label: "Features", value: features.join(", "), raw: features },
+    bytesRow("V8 heap limit", getHeapStatistics().heap_size_limit),
+    { label: "Thread pool size", value: threadPoolSize ?? "4 (the default, UV_THREADPOOL_SIZE is not set)", raw: Number(threadPoolSize ?? 4) },
+    { label: "Available parallelism", value: String(os.availableParallelism()), raw: os.availableParallelism() },
+    await getGpu(),
+  ];
+}
+
+/**
+ * Examines if the host has a GPU. The check reads only the names of Linux device files and starts no process.
+ *
+ * @returns The "GPU" row. The raw value is the list of the paths that exist.
+ *
+ * @example
+ * const row = await getGpu(); // value: "Found: /dev/nvidia0, /dev/nvidiactl"
+ */
+async function getGpu(): Promise<Row> {
+  const label = "GPU";
+
+  if (os.platform() !== "linux" && !SYSTEM_ROOT) {
+    return absentRow(label, "the check reads Linux device files");
+  }
+
+  const exists = await Promise.all(GPU_PATHS.map(hasSystemPath));
+  const found = GPU_PATHS.filter((_path, index) => exists[index]);
+
+  if (found.length === 0) {
+    return { label, value: "Not found: no NVIDIA, DRI, or AMD device file exists", raw: [] };
+  }
+
+  return { label, value: `Found: ${found.join(", ")}`, raw: found };
+}
+
+// The page shows which of these programs the PATH of the process has.
+const BINARIES = ["sh", "bash", "git", "curl", "wget", "tar", "unzip", "openssl", "ssh", "python3", "python", "node", "npm", "pnpm", "yarn", "bun", "deno", "go", "ruby", "java", "gcc", "make", "docker", "ffmpeg", "nvidia-smi"];
+
+/**
+ * Finds each program of `BINARIES` in the PATH directories. The function starts no process.
+ *
+ * @returns One row for each program, with its path or the text that the PATH does not have it.
+ *
+ * @example
+ * const rows = await getBinaries(); // { label: "git", value: "/usr/bin/git" }
+ */
+async function getBinaries(): Promise<Row[]> {
+  const directories = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+
+  return Promise.all(
+    BINARIES.map(async (name) => {
+      const candidates = directories.map((directory) => join(directory, name));
+      const isExecutable = await Promise.all(candidates.map(canExecute));
+      const path = candidates.find((_candidate, index) => isExecutable[index]);
+
+      return path ? { label: name, value: path } : { label: name, value: "Not found in PATH", raw: null };
+    }),
+  );
+}
+
+/**
+ * Examines if the process can execute a file.
+ *
+ * @param path The path of the file.
+ * @returns `true` if the file exists and the process has the execute permission.
+ *
+ * @example
+ * await canExecute("/usr/bin/git"); // true
+ */
+async function canExecute(path: string): Promise<boolean> {
+  try {
+    await access(path, constants.X_OK);
+
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function formatDuration(seconds: number): string {

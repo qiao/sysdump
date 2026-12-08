@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from "node:http";
 import { createServer, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 const PASSWORD = "example-password-0001";
@@ -121,6 +124,62 @@ async function send(server: TestServer, { method = "GET", path = "/", headers = 
   const chunks: Buffer[] = await incoming.toArray();
 
   return { status: incoming.statusCode, headers: incoming.headers, body: Buffer.concat(chunks).toString("utf8") };
+}
+
+// Example content of the Linux system files, for a container with a CPU quota, a memory limit, and a seccomp filter.
+const LINUX_FILES: Record<string, string> = {
+  "/etc/os-release": 'PRETTY_NAME="Example Linux 1"\nID=example\n',
+  "/proc/mounts": "overlay / overlay ro,relatime 0 0\ntmpfs /tmp tmpfs rw,nosuid 0 0\n",
+  "/proc/self/cgroup": "0::/app\n",
+  "/sys/fs/cgroup/cgroup.controllers": "cpu memory pids\n",
+  "/sys/fs/cgroup/app/cpu.max": "50000 100000\n",
+  "/sys/fs/cgroup/app/memory.max": "268435456\n",
+  "/sys/fs/cgroup/app/memory.current": "1048576\n",
+  "/sys/fs/cgroup/app/memory.swap.max": "max\n",
+  "/sys/fs/cgroup/app/pids.max": "1024\n",
+  "/proc/self/status": "Name:\tnode\nSeccomp:\t2\nNoNewPrivs:\t1\nCapEff:\t0000000000000401\nCapPrm:\t0000000000000000\nCapBnd:\t000001ffffffffff\n",
+  "/proc/version": "Linux version 6.1.0 (example)\n",
+  "/proc/cmdline": "console=ttyS0 pci=off virtio_mmio.device=4K@0xd0001000:5\n",
+  "/proc/1/comm": "init\n",
+  "/.dockerenv": "",
+  "/dev/nvidia0": "",
+};
+
+/**
+ * Makes a temporary directory that holds example Linux system files, for `SYSDUMP_FS_ROOT`.
+ *
+ * @param files The content of each file, by its absolute path on a Linux host.
+ * @returns The path of the directory.
+ *
+ * @example
+ * const root = await makeSystemRoot({ "/proc/1/comm": "init\n" });
+ */
+async function makeSystemRoot(files: Record<string, string>): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "sysdump-test-root-"));
+
+  await Promise.all(
+    Object.entries(files).map(async ([path, content]) => {
+      await mkdir(dirname(join(root, path)), { recursive: true });
+      await writeFile(join(root, path), content);
+    }),
+  );
+
+  return root;
+}
+
+/**
+ * Reads the sections of the JSON output.
+ *
+ * @param server The test server.
+ * @param cookie The session cookie.
+ * @returns The `sections` object of the JSON output.
+ *
+ * @example
+ * const sections = await readSections(server, cookie);
+ * sections.memory.total; // 17179869184
+ */
+async function readSections(server: TestServer, cookie: string): Promise<Record<string, Record<string, any>>> {
+  return JSON.parse((await send(server, { path: "/json", headers: { cookie } })).body).sections;
 }
 
 /**
@@ -344,6 +403,140 @@ describe("the JSON output", () => {
     assert.ok(token.length > 0);
     assert.ok(!response.body.includes(PASSWORD));
     assert.ok(!response.body.includes(token));
+  });
+});
+
+describe("the instance data", () => {
+  let first: TestServer;
+  let second: TestServer;
+
+  before(async () => {
+    [first, second] = await Promise.all([1, 2].map(() => startServer({ env: { SYSDUMP_PASSWORD: PASSWORD } })));
+  });
+
+  after(() => [first, second].forEach((server) => server.child.kill()));
+
+  test("the first request of an instance is a cold start, and the next request is warm", async () => {
+    // The 2 servers have the same password, so the cookie of the first server is valid on the second server, as on a platform that scales out.
+    const cookie = await openSession(first);
+    const cold = (await readSections(second, cookie)).instance!;
+    const warm = (await readSections(second, cookie)).instance!;
+
+    assert.equal(cold.startType, "cold");
+    assert.equal(cold.requestCount, 1);
+    assert.equal(warm.startType, "warm");
+    assert.equal(warm.requestCount, 2);
+    assert.equal(warm.instanceId, cold.instanceId);
+    assert.ok(warm.uptime >= cold.uptime);
+  });
+
+  test("2 instances have different instance IDs", async () => {
+    const cookie = await openSession(first);
+    const [one, two] = await Promise.all([first, second].map((server) => readSections(server, cookie)));
+
+    assert.notEqual(one!.instance!.instanceId, two!.instance!.instanceId);
+  });
+});
+
+describe("the system sections on a Linux container", () => {
+  let server: TestServer;
+  let root: string;
+  let sections: Record<string, Record<string, any>>;
+
+  before(async () => {
+    root = await makeSystemRoot(LINUX_FILES);
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD, SYSDUMP_FS_ROOT: root } });
+    sections = await readSections(server, await openSession(server));
+  });
+
+  after(async () => {
+    server.child.kill();
+    await rm(root, { recursive: true });
+  });
+
+  test("the container section gives the cgroup limits as numbers", () => {
+    const container = sections.container!;
+
+    assert.equal(container.containerRuntime, "docker");
+    assert.equal(container.cgroupVersion, 2);
+    assert.equal(container.cgroupPath, "/app");
+    assert.equal(container.cpuQuota, 0.5);
+    assert.equal(container.memoryLimit, 268435456);
+    assert.equal(container.memoryInUse, 1048576);
+    assert.equal(container.swapLimit, null);
+    assert.equal(container.processLimit, 1024);
+    assert.equal(container.hypervisorHint, "firecracker");
+    assert.equal(container.pid1, "init");
+  });
+
+  test("the security section decodes seccomp and the capabilities", () => {
+    const security = sections.security!;
+
+    assert.equal(security.seccompMode, 2);
+    assert.equal(security.noNewPrivileges, true);
+    assert.deepEqual(security.effectiveCapabilities, ["CHOWN", "NET_BIND_SERVICE"]);
+    assert.deepEqual(security.permittedCapabilities, []);
+    assert.equal(security.boundingCapabilities.length, 41);
+  });
+
+  test("the filesystem section gives the mount mode of the root", () => {
+    assert.equal(sections.filesystem!.rootMount, "ro");
+  });
+
+  test("the runtime section finds the GPU device file", () => {
+    assert.deepEqual(sections.runtime!.gpu, ["/dev/nvidia0"]);
+  });
+
+  test("the OS section reads the release file", () => {
+    assert.equal(sections.os!.PRETTY_NAME, "Example Linux 1");
+  });
+});
+
+describe("the system sections on a host with no Linux system files", () => {
+  let server: TestServer;
+  let root: string;
+  let cookie: string;
+
+  before(async () => {
+    root = await makeSystemRoot({});
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD, SYSDUMP_FS_ROOT: root, PATH: `${dirname(process.execPath)}` } });
+    cookie = await openSession(server);
+  });
+
+  after(async () => {
+    server.child.kill();
+    await rm(root, { recursive: true });
+  });
+
+  test("each value with no source is null in the JSON output", async () => {
+    const { container, security, filesystem } = await readSections(server, cookie);
+
+    ["cgroupVersion", "cpuQuota", "memoryLimit", "hypervisorHint", "pid1"].forEach((key) => assert.equal(container![key], null));
+    ["seccompMode", "effectiveCapabilities"].forEach((key) => assert.equal(security![key], null));
+    assert.equal(filesystem!.rootMount, null);
+    assert.equal(typeof security!.userId, "number");
+  });
+
+  test("the test write passes in the temporary directory and leaves no file", async () => {
+    const { filesystem } = await readSections(server, cookie);
+    const entry = filesystem![tmpdir()];
+    const leftovers = (await readdir(tmpdir())).filter((name) => name.startsWith(".sysdump-write-test-"));
+
+    assert.equal(entry.isWritable, true);
+    assert.equal(entry.writeError, null);
+    assert.equal(typeof entry.freeBytes, "number");
+    assert.deepEqual(leftovers, []);
+  });
+
+  test("the binaries section finds a program in PATH and gives null for a program that PATH does not have", async () => {
+    const { binaries, clock, runtime } = await readSections(server, cookie);
+
+    assert.equal(binaries!.node, process.execPath);
+    assert.equal(binaries!["nvidia-smi"], null);
+    assert.equal(typeof clock!.timeZone, "string");
+    assert.equal(typeof clock!.utcOffset, "number");
+    assert.equal(typeof runtime!.v8HeapLimit, "number");
+    assert.ok(Array.isArray(runtime!.execArguments));
   });
 });
 
