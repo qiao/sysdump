@@ -1,0 +1,26 @@
+/* Puts the form in the center, because the form is the only object on the page. */
+.vbg-custom-sign-in {
+  align-content: center;
+  box-sizing: border-box;
+  display: grid;
+  justify-items: center;
+  min-height: 100dvh;
+  padding: var(--vbg-space-6);
+}
+
+.vbg-custom-sign-in-form {
+  display: grid;
+  gap: var(--vbg-space-6);
+  max-width: 20rem;
+  min-width: 0;
+  width: 100%;
+}
+
+.vbg-custom-sign-in-form > * {
+  margin: 0;
+}
+
+/* Keeps one line for the error message, so the message moves no content when it shows. */
+.vbg-custom-sign-in-status {
+  min-height: var(--vbg-leading-caption);
+}

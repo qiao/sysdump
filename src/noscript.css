@@ -1,0 +1,14 @@
+/* With no script, show each long value in full and hide each control that needs the script. */
+.vbg-custom-clamp {
+  display: block;
+}
+
+[data-needs-script] {
+  display: none !important;
+}
+
+/* With no script, nothing reports that the fonts are ready, so show the content at once. */
+.vbg-custom-page:not([data-fonts]) body > * {
+  animation: none;
+  visibility: visible;
+}
