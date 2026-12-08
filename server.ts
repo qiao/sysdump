@@ -366,7 +366,9 @@ async function signIn(request: IncomingMessage, response: ServerResponse): Promi
   // If the `Content-Length` header gives a size above the limit, refuse the request before the server reads the body,
   // because the body is too large. A chunked body from a proxy has no `Content-Length` header, so `readBody` counts the bytes.
   const declaresLargeBody = Number(request.headers["content-length"]) > MAX_SIGN_IN_BODY_BYTES;
-  const body = declaresLargeBody ? undefined : await readBody(request, MAX_SIGN_IN_BODY_BYTES);
+
+  // If the client stops before the end of the body, the read fails. Use no body then, because a failed read must not stop the process.
+  const body = declaresLargeBody ? undefined : await readBody(request, MAX_SIGN_IN_BODY_BYTES).catch(() => undefined);
 
   if (body === undefined) {
     // Destroy the request after the response, so that the server reads no more of the body.

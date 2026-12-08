@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from "node:http";
-import { createServer, type AddressInfo } from "node:net";
+import { connect, createServer, type AddressInfo } from "node:net";
 import { after, before, describe, test } from "node:test";
 
 const PASSWORD = "example-password-0001";
@@ -301,6 +301,22 @@ describe("with a password in the environment", () => {
     // The status is 400 or 401, because the HTTP parser can refuse the extra bytes before the password check answers.
     assert.notEqual(response.status, 303);
     assert.equal(response.headers["set-cookie"], undefined);
+  });
+
+  test("a client that stops in the middle of the body does not stop the server", async () => {
+    const socket = connect(server.port, "127.0.0.1");
+
+    await once(socket, "connect");
+
+    // Read the response, because a socket that reads no data does not see that the server closed the connection.
+    socket.resume();
+    socket.end(`POST /login HTTP/1.1\r\nHost: localhost:${server.port}\r\nContent-Length: 100\r\n\r\npassword=`);
+    await once(socket, "close");
+
+    const response = await send(server);
+
+    assert.equal(response.status, 401);
+    assert.equal(server.child.exitCode, null);
   });
 });
 
