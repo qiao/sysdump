@@ -330,6 +330,8 @@ function readSessionCookie(response: TestResponse) {
   return { setCookie, pair };
 }
 
+// The tests of this group use one server, so they share its limit of 10 sign-in attempts in each minute.
+// The group uses 8 attempts. A request that the server refuses before the password check (status 403 or 413) is not an attempt.
 describe("with a password in the environment", () => {
   let server: TestServer;
 

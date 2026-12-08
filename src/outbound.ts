@@ -25,6 +25,7 @@ interface NetworkTarget {
  * A type alias, so that it is a `JsonValue`.
  */
 type TimedRequest = {
+  /** `true` if a full response came, with any status code. The probe tests the network, not the answer of the target. */
   ok: boolean;
   status: number | null;
   /** The error code, such as `ENETUNREACH`, or `timeout`. */
@@ -70,7 +71,7 @@ const GOOGLE: NetworkTarget = { id: "google", label: "www.google.com", url: "htt
 
 // The targets of the outbound network probe, in the order of their rows on the page.
 const NETWORK_TARGETS = [CLOUDFLARE_IPV4, CLOUDFLARE_IPV6, GOOGLE];
-const DNS_PROBE_HOST = "www.google.com";
+const DNS_PROBE_HOST = new URL(GOOGLE.url).hostname;
 const CLOCK_URL = GOOGLE.url;
 
 // The hosts of the targets, with no brackets around an IPv6 address.
@@ -91,7 +92,7 @@ export const CLOCK_PROBE: ProbePanel = {
 };
 
 /** The row of the "Clock" section that the clock probe fills. */
-export const CLOCK_SKEW_ROW: Row = { label: "Clock skew", value: NOT_RUN_TEXT, probe: "clockSkew" };
+export const CLOCK_SKEW_ROW: Row = { label: "Clock skew", value: NOT_RUN_TEXT, probeKey: "clockSkew" };
 
 /**
  * Builds the rows of the "Outbound network" section: the DNS resolvers, and one row for each result of the outbound network probe.
@@ -100,17 +101,17 @@ export const CLOCK_SKEW_ROW: Row = { label: "Clock skew", value: NOT_RUN_TEXT, p
  * @returns The rows. The probe name of each probe row is a key of `rows` in the JSON result of `/network`.
  *
  * @example
- * getOutbound()[1]; // { label: "Egress IPv4", value: "Not run", probe: "egressIpv4" }
+ * getOutbound()[1]; // { label: "Egress IPv4", value: "Not run", probeKey: "egressIpv4" }
  */
 export function getOutbound(): Row[] {
   const resolvers = getServers();
 
   return [
     { label: "DNS resolvers", value: resolvers.join(", ") || "None", raw: resolvers },
-    { label: "Egress IPv4", value: NOT_RUN_TEXT, probe: "egressIpv4" },
-    { label: "Egress IPv6", value: NOT_RUN_TEXT, probe: "egressIpv6" },
-    { label: `DNS lookup of ${DNS_PROBE_HOST}`, value: NOT_RUN_TEXT, probe: "dns" },
-    ...NETWORK_TARGETS.map((target) => ({ label: target.label, value: NOT_RUN_TEXT, probe: target.id })),
+    { label: "Egress IPv4", value: NOT_RUN_TEXT, probeKey: "egressIpv4" },
+    { label: "Egress IPv6", value: NOT_RUN_TEXT, probeKey: "egressIpv6" },
+    { label: `DNS lookup of ${DNS_PROBE_HOST}`, value: NOT_RUN_TEXT, probeKey: "dns" },
+    ...NETWORK_TARGETS.map((target) => ({ label: target.label, value: NOT_RUN_TEXT, probeKey: target.id })),
   ];
 }
 

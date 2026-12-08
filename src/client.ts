@@ -5,6 +5,13 @@
 // The page works with no script. The script adds the filter while typing, the mark of the section in view, the jump dialog,
 // the copy controls, and the probe results in the page.
 
+/** The row counts of one section, for `clientShowSectionCounts`. The browser gets no types, so this interface is not a part of /app.js. */
+interface SectionCounts {
+  hasFilter: boolean;
+  matchCount: number;
+  rowCount: number;
+}
+
 /**
  * Starts each part of the browser script.
  *
@@ -238,7 +245,7 @@ export function clientFilter(): void {
     document.querySelectorAll<HTMLElement>("[data-hide-in-filter]").forEach((part) => (part.hidden = Boolean(query)));
 
     clientSyncUrl();
-    window.dispatchEvent(new Event("scroll"));
+    clientLayoutChanged();
   };
 
   input.dataset.filtering = String(Boolean(input.value.trim()));
@@ -277,7 +284,7 @@ export function clientFilterSection(section: HTMLElement, query: string, wasFilt
   rows.forEach((row) => {
     const { key, text } = clientReadRow(row);
 
-    row.hidden = Boolean(query) && !`${key}\n${text}`.toLowerCase().includes(query);
+    row.hidden = !clientMatchesFilter(key, text, query);
   });
 
   const matchCount = rows.filter((row) => !row.hidden).length;
@@ -292,24 +299,68 @@ export function clientFilterSection(section: HTMLElement, query: string, wasFilt
     details.open = section.dataset.wasOpen !== "false";
   }
 
+  clientShowSectionCounts(section, { hasFilter: Boolean(query), matchCount, rowCount: rows.length });
+
+  return matchCount;
+}
+
+/**
+ * Examines if a row matches the filter. The server uses this same function for the first page, so the filter gives the same rows with and without the script.
+ *
+ * @param key The key of the row.
+ * @param text The text that the page shows for the value of the row.
+ * @param query The filter text in small letters. An empty text matches each row.
+ * @returns `true` if the key or the text has the filter text.
+ *
+ * @example
+ * clientMatchesFilter("PATH", "/usr/bin", "path"); // true
+ */
+export function clientMatchesFilter(key: string, text: string, query: string): boolean {
+  return !query || `${key}\n${text}`.toLowerCase().includes(query);
+}
+
+/**
+ * Shows the row count of a section in its heading and in the navigation.
+ *
+ * @param section The section.
+ * @param counts `hasFilter` is `true` if a filter is on, `matchCount` is the count of the rows that match, and `rowCount` is the count of all rows.
+ * @returns Nothing.
+ *
+ * @example
+ * clientShowSectionCounts(section, { hasFilter: true, matchCount: 2, rowCount: 18 }); // The heading shows "2 of 18 rows".
+ */
+export function clientShowSectionCounts(section: HTMLElement, { hasFilter, matchCount, rowCount }: SectionCounts): void {
   const sectionCount = section.querySelector<HTMLElement>("[data-section-count]");
-
-  if (sectionCount) {
-    sectionCount.textContent = query ? `${matchCount} of ${rows.length} rows` : `${rows.length} rows`;
-  }
-
   const navLink = document.querySelector<HTMLElement>(`[data-nav="${section.id}"]`);
   const navCount = navLink?.querySelector<HTMLElement>("[data-nav-count]");
 
-  if (navLink && navCount) {
-    // A section with no rows, such as the limit probes, shows its own count when no filter is on.
-    const shown = query || rows.length > 0 ? matchCount : Number(navCount.dataset.total ?? 0);
-
-    navCount.textContent = String(shown);
-    navLink.dataset.empty = String(shown === 0);
+  if (sectionCount) {
+    sectionCount.textContent = hasFilter ? `${matchCount} of ${rowCount} rows` : `${rowCount} rows`;
   }
 
-  return matchCount;
+  if (!navLink || !navCount) {
+    return;
+  }
+
+  // If a section has no rows and no filter is on, show the count from the page, because the limit probes are not rows.
+  const showsOwnCount = !hasFilter && rowCount === 0;
+  const shown = showsOwnCount ? Number(navCount.dataset.total ?? 0) : matchCount;
+
+  navCount.textContent = String(shown);
+  navLink.dataset.empty = String(shown === 0);
+}
+
+/**
+ * Tells the navigation that the sections moved with no scroll, after a filter change or after a section opens or closes.
+ * The navigation finds the section in view again on each scroll event, so this function sends one.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientLayoutChanged();
+ */
+export function clientLayoutChanged(): void {
+  window.dispatchEvent(new Event("scroll"));
 }
 
 /**
@@ -412,6 +463,8 @@ export function clientGoTo(id: string): void {
 
   clientScrollNear(target);
 
+  // A new hash makes the browser scroll to the target. Then the hash listener of `clientSections` scrolls again if the target shows later.
+  // The same hash gives no event, so scroll here.
   if (window.location.hash === `#${id}`) {
     target.scrollIntoView();
   } else {
@@ -443,7 +496,7 @@ export function clientSections(): void {
     details.addEventListener("toggle", () => {
       label();
       clientSyncUrl();
-      window.dispatchEvent(new Event("scroll"));
+      clientLayoutChanged();
     }),
   );
 
@@ -629,11 +682,6 @@ export function clientPalette(): void {
 
   if (!dialog || !list || !input) {
     return;
-  }
-
-  // Show the key of the platform: Command on a Mac, Control on the other platforms.
-  if (!/Mac|iPhone|iPad/.test(navigator.platform)) {
-    document.querySelectorAll("kbd").forEach((key) => (key.textContent = key.textContent?.replace("⌘", "Ctrl ") ?? ""));
   }
 
   const select = (index: number) => {
@@ -1181,6 +1229,11 @@ export function clientStreamResult(text: string, arrivals: number[], elapsedMs: 
  */
 export function clientKeyboard(): void {
   const filter = document.querySelector<HTMLInputElement>("#filter");
+
+  // Show the key of the platform in each key hint of the page: Command on a Mac, Control on the other platforms.
+  if (!/Mac|iPhone|iPad/.test(navigator.platform)) {
+    document.querySelectorAll("kbd").forEach((key) => (key.textContent = key.textContent?.replace("⌘", "Ctrl ") ?? ""));
+  }
 
   document.addEventListener("keydown", (event) => {
     const target = event.target instanceof HTMLElement ? event.target : null;

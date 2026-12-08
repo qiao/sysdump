@@ -1,7 +1,9 @@
 // The data shapes of the page: a snapshot has sections, and a section has rows. Each row has the text for the page and the value for the JSON output.
 
-import type { JsonValue } from "./respond.ts";
 import { formatBytes, formatCount, formatDuration } from "./text.ts";
+
+/** A value that JSON can hold. */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 /** A label and value pair that the page shows as one table row. */
 export interface Row {
@@ -16,8 +18,11 @@ export interface Row {
   hint?: string;
   /** `true` if the host does not have the source of the value. `value` then gives the reason. */
   isAbsent?: boolean;
-  /** The name of the probe result that fills the row. The row has no data until the reader runs the probe, so the JSON and the Markdown output leave it out. */
-  probe?: string;
+  /**
+   * The key of the probe result that fills the row: a key of `rows` in the JSON result of the probe route.
+   * The row has no data until the reader runs the probe, so the JSON and the Markdown output leave it out.
+   */
+  probeKey?: string;
 }
 
 /** The on-demand action of a section. The page shows its button above the rows that the probe fills. */
@@ -26,7 +31,7 @@ export interface ProbePanel {
   route: string;
   /** The label of the button. */
   action: string;
-  /** Says what the probe sends, and to which hosts. */
+  /** The text that says what the probe sends, and to which hosts. The page escapes it. */
   description: string;
 }
 
@@ -39,8 +44,9 @@ export interface Section {
   keyLabel: string;
   rows: Row[];
   /** `true` if each label is an identifier, such as a variable name. The page then shows the rows in the monospace font, and the JSON output keeps each label as its key. */
-  mono: boolean;
-  probe?: ProbePanel;
+  hasIdentifierLabels: boolean;
+  /** The control that runs the probe of the section, if the section has probe rows. */
+  probePanel?: ProbePanel;
 }
 
 /** The data of the page for one request. */
@@ -63,7 +69,21 @@ export interface Snapshot {
  * getDataRows(clockSection).some((row) => row.label === "Clock skew"); // false
  */
 export function getDataRows(section: Section): Row[] {
-  return section.rows.filter((row) => row.probe === undefined);
+  return section.rows.filter((row) => row.probeKey === undefined);
+}
+
+/**
+ * Builds the URL-safe element ID of a row, such as `env-PATH` or `headers-user-agent`. A link to the row uses this ID.
+ *
+ * @param sectionId The ID of the section.
+ * @param label The label of the row.
+ * @returns The ID. Each group of characters that a URL cannot hold becomes one hyphen.
+ *
+ * @example
+ * toRowId("memory", "Memory limit"); // "memory-Memory-limit"
+ */
+export function toRowId(sectionId: string, label: string): string {
+  return `${sectionId}-${label.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "")}`;
 }
 
 /**

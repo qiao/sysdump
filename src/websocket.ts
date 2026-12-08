@@ -83,6 +83,14 @@ export function upgradeToWebSocket(request: IncomingMessage, socket: Duplex): vo
     return;
   }
 
+  // Take the place in the probe limit last, because only an accepted connection releases it.
+  const isOverProbeLimit = takeProbeSlot() !== undefined;
+
+  if (isOverProbeLimit) {
+    refuseUpgrade(socket, 429);
+    return;
+  }
+
   const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}${WEBSOCKET_GUID}`).digest("base64");
   const connection: WebSocketConnection = { pending: Buffer.alloc(0), messageCount: 0 };
 
@@ -101,10 +109,10 @@ export function upgradeToWebSocket(request: IncomingMessage, socket: Duplex): vo
 }
 
 /**
- * Examines an upgrade request that has a session: the path, the origin, the WebSocket headers, and the probe limit.
+ * Examines an upgrade request that has a session: the path, the origin, and the WebSocket headers.
  *
  * @param request The upgrade request.
- * @returns The status code of the refusal, or `undefined` if the server accepts the upgrade. An accepted upgrade has a place in the probe limit.
+ * @returns The status code of the refusal, or `undefined` if the request is a correct WebSocket handshake.
  *
  * @example
  * const status = getUpgradeRefusal(request); // 403 for a page of a different origin
@@ -127,10 +135,6 @@ function getUpgradeRefusal(request: IncomingMessage): number | undefined {
 
   if (!isWebSocketRequest) {
     return 400;
-  }
-
-  if (takeProbeSlot() !== undefined) {
-    return 429;
   }
 
   return undefined;

@@ -114,7 +114,11 @@ export function startTimer(): () => number {
 export async function sendSleepProbe(context: RouteContext): Promise<void> {
   const requestedMs = readIntegerParameter(context, { name: "ms", fallback: 1000, min: 0, max: MAX_SLEEP_MS });
 
-  if (requestedMs === undefined || !startProbe(context.response)) {
+  if (requestedMs === undefined) {
+    return;
+  }
+
+  if (!startProbe(context.response)) {
     return;
   }
 
@@ -145,7 +149,11 @@ export async function sendStreamProbe(context: RouteContext): Promise<void> {
 
   const intervalMs = readIntegerParameter(context, { name: "interval", fallback: 500, min: MIN_STREAM_INTERVAL_MS, max: MAX_STREAM_INTERVAL_MS });
 
-  if (intervalMs === undefined || !startProbe(context.response)) {
+  if (intervalMs === undefined) {
+    return;
+  }
+
+  if (!startProbe(context.response)) {
     return;
   }
 
@@ -181,7 +189,11 @@ export async function sendStreamProbe(context: RouteContext): Promise<void> {
 export async function sendSizeProbe(context: RouteContext): Promise<void> {
   const bytes = readIntegerParameter(context, { name: "bytes", fallback: 1024 * 1024, min: 0, max: MAX_SIZE_BYTES });
 
-  if (bytes === undefined || !startProbe(context.response)) {
+  if (bytes === undefined) {
+    return;
+  }
+
+  if (!startProbe(context.response)) {
     return;
   }
 

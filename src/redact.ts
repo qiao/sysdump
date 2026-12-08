@@ -1,8 +1,7 @@
 // The redacted view: the view of the sections that a person can share. The page, the JSON output, and the Markdown output use this one redaction.
 
 import { REDACTED } from "./config.ts";
-import type { JsonValue } from "./respond.ts";
-import type { Row, Section } from "./rows.ts";
+import type { JsonValue, Row, Section } from "./rows.ts";
 
 // The redacted view hides the value of a variable or a header whose name has one of these texts in any position, such as PGPASSWORD
 // or NGROK_AUTHTOKEN. Each text is long, so a name that has it by chance is rare.
@@ -70,7 +69,14 @@ export function redactSections(sections: Section[]): Section[] {
   return sections.map((section) => {
     const hasSecretNames = SECTIONS_WITH_SECRET_NAMES.has(section.id);
 
-    return { ...section, rows: section.rows.map((row) => (hasSecretNames && isSecretName(row.label) ? { label: row.label, value: REDACTED } : redactRow(row))) };
+    const rows = section.rows.map((row) => {
+      const hasSecretName = hasSecretNames && isSecretName(row.label);
+
+      // A secret by its name loses its full value, and also its raw value and its hint, which can hold the same secret.
+      return hasSecretName ? { label: row.label, value: REDACTED } : redactRow(row);
+    });
+
+    return { ...section, rows };
   });
 }
 
@@ -105,13 +111,11 @@ function isSecretName(name: string): boolean {
  * redactRow({ label: "Arguments", value: "node app.ts --db postgres://user:example@db.example/app" }).value; // "node app.ts --db postgres://user:[redacted]@db.example/app"
  */
 function redactRow(row: Row): Row {
-  const redacted: Row = { ...row, value: redactText(row.value) };
-
-  if (row.raw !== undefined) {
-    redacted.raw = redactJson(row.raw);
+  if (row.raw === undefined) {
+    return { ...row, value: redactText(row.value) };
   }
 
-  return redacted;
+  return { ...row, value: redactText(row.value), raw: redactJson(row.raw) };
 }
 
 /**

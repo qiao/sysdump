@@ -1,8 +1,7 @@
 // The JSON output of the snapshot, for a script that reads one value or compares 2 runtimes.
 
-import { getDataRows, type Row, type Section, type Snapshot } from "./rows.ts";
+import { getDataRows, type JsonValue, type Row, type Section, type Snapshot } from "./rows.ts";
 import { CLOCK_PROBE, OUTBOUND_PROBE } from "./outbound.ts";
-import type { JsonValue } from "./respond.ts";
 import { buildSummary } from "./summary.ts";
 import { toUniqueNames } from "./text.ts";
 
@@ -55,11 +54,11 @@ export function toJsonSnapshot({ collectedAt, isRedacted, sections }: Snapshot):
  * @returns The object, with the keys in the order of the rows.
  *
  * @example
- * toJsonSection({ id: "memory", title: "Memory", keyLabel: "Measure", mono: false, rows: [{ label: "Process RSS", value: "1 MiB", raw: 1048576 }] }); // { processRss: 1048576 }
+ * toJsonSection({ id: "memory", title: "Memory", keyLabel: "Measure", hasIdentifierLabels: false, rows: [{ label: "Process RSS", value: "1 MiB", raw: 1048576 }] }); // { processRss: 1048576 }
  */
 function toJsonSection(section: Section): Record<string, JsonValue> {
   const rows = getDataRows(section);
-  const keys = toUniqueNames(rows.map((row) => row.key ?? (section.mono ? row.label : toCamelCase(row.label))));
+  const keys = toUniqueNames(rows.map((row) => row.key ?? (section.hasIdentifierLabels ? row.label : toCamelCase(row.label))));
 
   return Object.fromEntries(rows.map((row, index) => [keys[index], toJsonValue(row)]));
 }

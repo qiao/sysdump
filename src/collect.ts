@@ -24,6 +24,16 @@ interface FilesystemSpace {
   type: string;
 }
 
+/** The labels of the rows that the summary reads or links to. A label is the name of its row, so the collector and the summary must use the same text. */
+export const ROW_LABELS = {
+  instanceId: "Instance ID",
+  startType: "Start type",
+  requestCount: "Request count",
+  memoryTotal: "Total",
+  memoryLimit: "Memory limit",
+  nodeVersion: "Node.js version",
+};
+
 /** The ID of this process. A platform that starts a second instance gives a different ID and a lower request count. */
 export const INSTANCE_ID = randomBytes(6).toString("hex");
 
@@ -63,34 +73,34 @@ const BINARIES = ["sh", "bash", "git", "curl", "wget", "tar", "unzip", "openssl"
  *
  * @example
  * const sections = await collectSections(request.headers, 1);
- * sections[0]; // { id: "headers", title: "Headers", keyLabel: "Header", mono: true, rows: [{ label: "accept", value: "text/html" }, ...] }
+ * sections[0]; // { id: "headers", title: "Headers", keyLabel: "Header", hasIdentifierLabels: true, rows: [{ label: "accept", value: "text/html" }, ...] }
  */
 export async function collectSections(headers: IncomingHttpHeaders, requestNumber: number): Promise<Section[]> {
   const [osRows, filesystem, container, security, runtime, binaries] = await Promise.all([getOs(), getFilesystem(), getContainer(), getSecurity(), getRuntime(), getBinaries()]);
 
   return [
-    { id: "headers", title: "Headers", keyLabel: "Header", rows: getHeaders(headers), mono: true },
-    { id: "env", title: "Environment", keyLabel: "Variable", rows: toRows(process.env), mono: true },
-    { id: "instance", title: "Instance", keyLabel: "Field", rows: getInstance(requestNumber), mono: false },
-    { id: "cpu", title: "CPU", keyLabel: "CPU", rows: getCpus(), mono: true },
-    { id: "memory", title: "Memory", keyLabel: "Measure", rows: getMemory(container), mono: false },
-    { id: "filesystem", title: "Filesystem", keyLabel: "Path", rows: filesystem, mono: true },
-    { id: "container", title: "Container", keyLabel: "Field", rows: container, mono: false },
-    { id: "security", title: "Security", keyLabel: "Field", rows: security, mono: false },
-    { id: "network", title: "Network", keyLabel: "Interface", rows: getNetwork(), mono: true },
-    { id: "outbound", title: "Outbound network", keyLabel: "Field", rows: getOutbound(), mono: false, probe: OUTBOUND_PROBE },
-    { id: "clock", title: "Clock", keyLabel: "Field", rows: [...getClock(), CLOCK_SKEW_ROW], mono: false, probe: CLOCK_PROBE },
-    { id: "os", title: "OS", keyLabel: "Field", rows: osRows, mono: false },
-    { id: "kernel", title: "Kernel", keyLabel: "Field", rows: getUname(), mono: false },
-    { id: "process", title: "Process", keyLabel: "Field", rows: getProcess(), mono: false },
-    { id: "runtime", title: "Runtime", keyLabel: "Field", rows: runtime, mono: false },
-    { id: "versions", title: "Versions", keyLabel: "Component", rows: toRows(process.versions), mono: true },
-    { id: "binaries", title: "Binaries", keyLabel: "Program", rows: binaries, mono: true },
+    { id: "headers", title: "Headers", keyLabel: "Header", rows: getHeaders(headers), hasIdentifierLabels: true },
+    { id: "env", title: "Environment", keyLabel: "Variable", rows: toRows(process.env), hasIdentifierLabels: true },
+    { id: "instance", title: "Instance", keyLabel: "Field", rows: getInstance(requestNumber), hasIdentifierLabels: false },
+    { id: "cpu", title: "CPU", keyLabel: "CPU", rows: getCpus(), hasIdentifierLabels: true },
+    { id: "memory", title: "Memory", keyLabel: "Measure", rows: getMemory(container), hasIdentifierLabels: false },
+    { id: "filesystem", title: "Filesystem", keyLabel: "Path", rows: filesystem, hasIdentifierLabels: true },
+    { id: "container", title: "Container", keyLabel: "Field", rows: container, hasIdentifierLabels: false },
+    { id: "security", title: "Security", keyLabel: "Field", rows: security, hasIdentifierLabels: false },
+    { id: "network", title: "Network", keyLabel: "Interface", rows: getNetwork(), hasIdentifierLabels: true },
+    { id: "outbound", title: "Outbound network", keyLabel: "Field", rows: getOutbound(), hasIdentifierLabels: false, probePanel: OUTBOUND_PROBE },
+    { id: "clock", title: "Clock", keyLabel: "Field", rows: [...getClock(), CLOCK_SKEW_ROW], hasIdentifierLabels: false, probePanel: CLOCK_PROBE },
+    { id: "os", title: "OS", keyLabel: "Field", rows: osRows, hasIdentifierLabels: false },
+    { id: "kernel", title: "Kernel", keyLabel: "Field", rows: getUname(), hasIdentifierLabels: false },
+    { id: "process", title: "Process", keyLabel: "Field", rows: getProcess(), hasIdentifierLabels: false },
+    { id: "runtime", title: "Runtime", keyLabel: "Field", rows: runtime, hasIdentifierLabels: false },
+    { id: "versions", title: "Versions", keyLabel: "Component", rows: toRows(process.versions), hasIdentifierLabels: true },
+    { id: "binaries", title: "Binaries", keyLabel: "Program", rows: binaries, hasIdentifierLabels: true },
   ];
 }
 
 /**
- * Counts one request of this instance.
+ * Counts one request of this instance, and records the time of the first request for the "First request" row.
  *
  * @returns The position of the request in the requests of this instance. The first request has the number 1.
  *
@@ -175,9 +185,9 @@ function getInstance(requestNumber: number): Row[] {
   const listenMs = Math.round(instance.listeningAt - instance.startedAt);
 
   return [
-    { label: "Instance ID", value: INSTANCE_ID },
-    { label: "Start type", value: startType, raw: isColdStart ? "cold" : "warm" },
-    { label: "Request count", value: formatCount(requestNumber), raw: requestNumber, hint: "All routes and all clients, since the process start" },
+    { label: ROW_LABELS.instanceId, value: INSTANCE_ID },
+    { label: ROW_LABELS.startType, value: startType, raw: isColdStart ? "cold" : "warm" },
+    { label: ROW_LABELS.requestCount, value: formatCount(requestNumber), raw: requestNumber, hint: "All routes and all clients, since the process start" },
     { label: "Started at", value: new Date(instance.startedAt).toISOString() },
     durationRow("Uptime", process.uptime()),
     { label: "Start duration", value: `${formatCount(listenMs)} ms from the process start to the open port`, raw: listenMs },
@@ -315,10 +325,10 @@ function getMemory(containerRows: Row[]): Row[] {
   const limit = Math.min(...limits);
 
   return [
-    bytesRow("Total", total),
+    bytesRow(ROW_LABELS.memoryTotal, total),
     bytesRow("Free", free),
     { label: "Used", value: `${formatBytes(used)} (${((used / total) * 100).toFixed(1)}%, total minus free)`, raw: used, hint: `${formatCount(used)} bytes. The OS can release its file cache, so "Available memory" shows what the process can get` },
-    hasLimit ? bytesRow("Memory limit", limit) : { label: "Memory limit", value: "No limit: the process can use the total of the host", raw: null },
+    hasLimit ? bytesRow(ROW_LABELS.memoryLimit, limit) : { label: ROW_LABELS.memoryLimit, value: "No limit: the process can use the total of the host", raw: null },
     bytesRow("Available memory", process.availableMemory()),
     bytesRow("Process RSS", usage.rss),
     bytesRow("Process heap used", usage.heapUsed),
@@ -354,10 +364,13 @@ async function getFilesystem(): Promise<Row[]> {
  */
 async function getRootMount(): Promise<Row> {
   const label = "Root mount";
+
+  // The Filesystem section keeps each label as its JSON key, because the other labels are paths. This row is not a path, so it gets a key.
+  const key = "rootMount";
   const mounts = await readSystemFile("/proc/mounts");
 
   if (mounts === undefined) {
-    return { ...absentRow(label, "/proc/mounts exists only on Linux"), key: "rootMount" };
+    return { ...absentRow(label, "/proc/mounts exists only on Linux"), key };
   }
 
   // Each line has the device, the mount point, the type, and the options. The last line for "/" is the mount in use.
@@ -365,7 +378,7 @@ async function getRootMount(): Promise<Row> {
   const type = rootMount?.[2] ?? "";
   const isReadOnly = rootMount?.[3]?.split(",").includes("ro") ?? false;
 
-  return { label, key: "rootMount", value: `${isReadOnly ? "Read-only" : "Read-write"} (${type})`, raw: isReadOnly ? "ro" : "rw" };
+  return { label, key, value: `${isReadOnly ? "Read-only" : "Read-write"} (${type})`, raw: isReadOnly ? "ro" : "rw" };
 }
 
 /**
@@ -471,7 +484,7 @@ function getClock(): Row[] {
     { label: "UTC offset", value: `${sign}${hours}:${minutes}`, raw: offsetMinutes, hint: `${offsetMinutes} minutes` },
     { label: "UTC time", value: now.toISOString() },
     { label: "Local time", value: now.toString() },
-    variable === undefined ? { label: "TZ variable", key: "tzVariable", value: "Not set: the host default applies", raw: null } : { label: "TZ variable", key: "tzVariable", value: variable },
+    variable === undefined ? { label: "TZ variable", value: "Not set: the host default applies", raw: null } : { label: "TZ variable", value: variable },
   ];
 }
 
@@ -536,10 +549,10 @@ async function getRuntime(): Promise<Row[]> {
   const threadPoolSize = process.env.UV_THREADPOOL_SIZE;
 
   return [
-    { label: "Node.js version", value: process.version },
+    { label: ROW_LABELS.nodeVersion, value: process.version },
     { label: "Release line", value: process.release.lts ? `LTS ${process.release.lts}` : "Not an LTS release", raw: process.release.lts ?? null },
     { label: "Exec arguments", value: process.execArgv.join(" ") || "None", raw: process.execArgv },
-    nodeOptions ? { label: "NODE_OPTIONS", key: "nodeOptions", value: nodeOptions } : { label: "NODE_OPTIONS", key: "nodeOptions", value: "Not set", raw: null },
+    nodeOptions ? { label: "NODE_OPTIONS", value: nodeOptions } : { label: "NODE_OPTIONS", value: "Not set", raw: null },
     { label: "Features", value: features.join(", "), raw: features },
     bytesRow("V8 heap limit", getHeapStatistics().heap_size_limit),
     { label: "Thread pool size", value: threadPoolSize ?? "4 (the default, UV_THREADPOOL_SIZE is not set)", raw: Number(threadPoolSize ?? 4) },

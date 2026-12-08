@@ -167,7 +167,10 @@ export async function signIn(request: IncomingMessage, response: ServerResponse,
   // If the client stops before the end of the body, the read fails. Use no body then, because a failed read must not stop the process.
   const body = declaresLargeBody ? undefined : await readBody(request, MAX_SIGN_IN_BODY_BYTES).catch(() => undefined);
 
-  if (body === undefined) {
+  // The body is absent in 2 cases: it is larger than the limit, or the client stopped before its end.
+  const hasNoBody = body === undefined;
+
+  if (hasNoBody) {
     // Destroy the request after the response, so that the server reads no more of the body.
     response.writeHead(413, { "content-type": "text/plain", connection: "close" }).end("The request is too large\n", () => request.destroy());
     return;

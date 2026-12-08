@@ -8,6 +8,9 @@ import { SYSTEM_ROOT } from "./config.ts";
 import { absentRow, bytesRow, type Row } from "./rows.ts";
 import { formatCount, parseFields } from "./text.ts";
 
+/** The label of the CPU quota row, which the summary reads. */
+export const CPU_QUOTA_LABEL = "CPU quota";
+
 /** The label of the memory limit in the Container section. It names its source, because the Memory section has the "Memory limit" row. */
 export const CGROUP_MEMORY_LIMIT_LABEL = "cgroup memory limit";
 
@@ -65,7 +68,7 @@ export async function getContainer(): Promise<Row[]> {
     runtime,
     ...cgroupRows,
     hypervisor,
-    init === undefined ? absentRow("PID 1", "/proc/1/comm exists only on Linux") : { label: "PID 1", key: "pid1", value: init },
+    init === undefined ? absentRow("PID 1", "/proc/1/comm exists only on Linux") : { label: "PID 1", value: init },
     commandLine === undefined ? absentRow("Kernel command line", "/proc/cmdline exists only on Linux") : { label: "Kernel command line", value: commandLine },
   ];
 }
@@ -209,7 +212,7 @@ async function getCgroupRows(): Promise<Row[]> {
   if (membership === undefined) {
     const reason = "/proc/self/cgroup exists only on Linux";
 
-    return ["cgroup version", "cgroup path", "CPU quota", CGROUP_MEMORY_LIMIT_LABEL, "Memory in use", "Swap limit", "Process limit"].map((label) => absentRow(label, reason));
+    return ["cgroup version", "cgroup path", CPU_QUOTA_LABEL, CGROUP_MEMORY_LIMIT_LABEL, "Memory in use", "Swap limit", "Process limit"].map((label) => absentRow(label, reason));
   }
 
   // cgroup v2 has one line that starts with "0::". cgroup v1 has one line for each controller.
@@ -218,8 +221,9 @@ async function getCgroupRows(): Promise<Row[]> {
   const files = isV2 ? CGROUP_V2_FILES : CGROUP_V1_FILES;
 
   // Without a cgroup namespace, the files of the process are in the directory of its cgroup path, so that directory comes first.
-  const ownDirectory = unifiedPath === "/" ? CGROUP_ROOT : `${CGROUP_ROOT}${unifiedPath}`;
-  const directories = isV2 ? [ownDirectory, CGROUP_ROOT] : [CGROUP_ROOT];
+  // For the path "/", and for cgroup v1, the files are in the root directory only.
+  const hasOwnDirectory = isV2 && unifiedPath !== "/";
+  const directories = hasOwnDirectory ? [`${CGROUP_ROOT}${unifiedPath}`, CGROUP_ROOT] : [CGROUP_ROOT];
   const read = (file: string) => readFirstSystemFile(directories.map((directory) => `${directory}/${file}`));
 
   const [cpuQuota, memoryLimit, memoryUsage, swapLimit, processLimit] = await Promise.all([
@@ -269,7 +273,7 @@ async function readV1CpuQuota(): Promise<string[] | undefined> {
  * cpuQuotaRow(["50000", "100000"]); // value: "0.50 CPU (50,000 of each 100,000 microseconds)", raw: 0.5
  */
 function cpuQuotaRow(fields: string[] | undefined): Row {
-  const label = "CPU quota";
+  const label = CPU_QUOTA_LABEL;
 
   if (!fields) {
     return absentRow(label, "the cgroup of this process has no CPU quota file");

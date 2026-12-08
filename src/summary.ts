@@ -2,10 +2,10 @@
 
 import os from "node:os";
 
-import { INSTANCE_ID } from "./collect.ts";
-import { findNumber, type Row, type Section } from "./rows.ts";
+import { INSTANCE_ID, ROW_LABELS } from "./collect.ts";
+import { CPU_QUOTA_LABEL } from "./linux.ts";
+import { findNumber, toRowId, type JsonValue, type Row, type Section } from "./rows.ts";
 import { NOT_RUN_TEXT } from "./config.ts";
-import type { JsonValue } from "./respond.ts";
 import { formatBytes, formatDuration } from "./text.ts";
 
 /** One fact of the summary. */
@@ -18,7 +18,7 @@ export interface SummaryItem {
   /** The link to the row or the section that holds the full value. */
   href: string;
   /** The name of the probe result that fills the item. The item has no data until the reader runs the probe. */
-  probe?: string;
+  probeKey?: string;
 }
 
 /** A platform that the summary can name, the variable that shows it, and the variable that holds its region. */
@@ -47,7 +47,8 @@ const REGION_VARIABLES = ["AWS_REGION", "AWS_DEFAULT_REGION"];
 
 /**
  * Builds the summary from the sections. Each item links to the row with the full value.
- * Each value that comes from the host comes from a row, so the summary of redacted sections has the redacted values.
+ * Each text value that comes from the environment or from a system file comes from a row, so the summary of redacted sections has the redacted values.
+ * The numbers of the host, such as the memory total, come from Node.js.
  *
  * @param sections The sections of the page.
  * @returns The 8 items of the summary, in the order of the page.
@@ -65,8 +66,8 @@ export function buildSummary(sections: Section[]): SummaryItem[] {
     getCpuItem(rows.container),
     getInstanceItem(rows.instance),
     // The egress address has no value until the reader runs the outbound probe, because the page sends no request to a different host by itself.
-    { label: "Egress IP", value: NOT_RUN_TEXT, detail: "Run the outbound probe", facts: {}, href: "#outbound", probe: "egress" },
-    { label: "Node.js", value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, facts: { node: process.versions.node }, href: "#runtime-Node.js-version" },
+    { label: "Egress IP", value: NOT_RUN_TEXT, detail: "Run the outbound probe", facts: {}, href: "#outbound", probeKey: "egress" },
+    { label: "Node.js", value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, facts: { node: process.versions.node }, href: `#${toRowId("runtime", ROW_LABELS.nodeVersion)}` },
     getOsItem(rows.os),
   ];
 }
@@ -100,7 +101,7 @@ function getPlatformItem(envRows: Row[]): SummaryItem {
     return { label: "Platform", value: "Not detected", detail: "No known platform variable is set", facts: { platform: null }, href: "#env" };
   }
 
-  return { label: "Platform", value: platform.name, detail: `From the variable ${platform.variable}`, facts: { platform: platform.name }, href: `#env-${platform.variable}` };
+  return { label: "Platform", value: platform.name, detail: `From the variable ${platform.variable}`, facts: { platform: platform.name }, href: `#${toRowId("env", platform.variable)}` };
 }
 
 /**
@@ -121,7 +122,7 @@ function getRegionItem(envRows: Row[]): SummaryItem {
     return { label: "Region", value: "Not available", detail: "No region variable is set", facts: { region: null }, href: "#env" };
   }
 
-  return { label: "Region", value: region.value, detail: `From the variable ${region.label}`, facts: { region: region.value }, href: `#env-${region.label}` };
+  return { label: "Region", value: region.value, detail: `From the variable ${region.label}`, facts: { region: region.value }, href: `#${toRowId("env", region.label)}` };
 }
 
 /**
@@ -135,13 +136,13 @@ function getRegionItem(envRows: Row[]): SummaryItem {
  */
 function getMemoryItem(memoryRows: Row[]): SummaryItem {
   const total = os.totalmem();
-  const limit = findNumber(memoryRows, "Memory limit");
+  const limit = findNumber(memoryRows, ROW_LABELS.memoryLimit);
 
   if (limit === undefined) {
-    return { label: "Memory", value: formatBytes(total), detail: "Total of the host, no limit", facts: { usableMemory: total }, href: "#memory-Total" };
+    return { label: "Memory", value: formatBytes(total), detail: "Total of the host, no limit", facts: { usableMemory: total }, href: `#${toRowId("memory", ROW_LABELS.memoryTotal)}` };
   }
 
-  return { label: "Memory", value: formatBytes(limit), detail: `Memory limit. Host: ${formatBytes(total)}`, facts: { usableMemory: limit }, href: "#memory-Memory-limit" };
+  return { label: "Memory", value: formatBytes(limit), detail: `Memory limit. Host: ${formatBytes(total)}`, facts: { usableMemory: limit }, href: `#${toRowId("memory", ROW_LABELS.memoryLimit)}` };
 }
 
 /**
@@ -155,13 +156,13 @@ function getMemoryItem(memoryRows: Row[]): SummaryItem {
  */
 function getCpuItem(containerRows: Row[]): SummaryItem {
   const count = os.availableParallelism();
-  const quota = findNumber(containerRows, "CPU quota");
+  const quota = findNumber(containerRows, CPU_QUOTA_LABEL);
 
   if (quota === undefined) {
     return { label: "CPUs", value: String(count), detail: os.cpus()[0]?.model ?? "unknown", facts: { usableCpus: count }, href: "#cpu" };
   }
 
-  return { label: "CPUs", value: quota.toFixed(2), detail: `CPU quota. Host: ${count} CPUs`, facts: { usableCpus: quota }, href: "#container-CPU-quota" };
+  return { label: "CPUs", value: quota.toFixed(2), detail: `CPU quota. Host: ${count} CPUs`, facts: { usableCpus: quota }, href: `#${toRowId("container", CPU_QUOTA_LABEL)}` };
 }
 
 /**
@@ -175,15 +176,15 @@ function getCpuItem(containerRows: Row[]): SummaryItem {
  */
 function getInstanceItem(instanceRows: Row[]): SummaryItem {
   const uptime = process.uptime();
-  const isColdStart = instanceRows.some((row) => row.label === "Start type" && row.raw === "cold");
-  const requestCount = instanceRows.find((row) => row.label === "Request count")?.value ?? "";
+  const isColdStart = instanceRows.some((row) => row.label === ROW_LABELS.startType && row.raw === "cold");
+  const requestCount = instanceRows.find((row) => row.label === ROW_LABELS.requestCount)?.value ?? "";
 
   return {
     label: "Instance",
     value: INSTANCE_ID,
     detail: `Up ${formatDuration(uptime)}. ${isColdStart ? "Cold start" : "Warm start"}, request ${requestCount}`,
     facts: { instanceId: INSTANCE_ID, uptime },
-    href: "#instance-Instance-ID",
+    href: `#${toRowId("instance", ROW_LABELS.instanceId)}`,
   };
 }
 

@@ -1,9 +1,10 @@
 // The HTML page: the top bar, the navigation, the summary, one table for each section, and the limit probes.
 
+import { clientMatchesFilter } from "./client.ts";
 import { INSTANCE_ID } from "./collect.ts";
 import { EMPTY_TEXT, MAX_ACTIVE_PROBES, MAX_PROBES, MAX_SIZE_BYTES, MAX_SLEEP_MS, MAX_STREAM_MS, MAX_WEBSOCKET_MESSAGES, MAX_WEBSOCKET_MS, NOT_RUN_TEXT, OUTBOUND_TIMEOUT_MS, REDACTED, WEBSOCKET_PATH } from "./config.ts";
 import { isRedactedView } from "./redact.ts";
-import type { Row, Section, Snapshot } from "./rows.ts";
+import { toRowId, type Row, type Section, type Snapshot } from "./rows.ts";
 import { buildSummary, type SummaryItem } from "./summary.ts";
 import { escapeHtml, formatBytes, formatCount, toUniqueNames } from "./text.ts";
 
@@ -38,8 +39,8 @@ interface LimitProbe {
   /** `true` if the probe runs only in the browser script. Each other probe also works with no script: the browser then opens the result of the route. */
   isScriptOnly?: boolean;
   title: string;
-  /** The HTML that says what the probe does, with its maximum. */
-  description: string;
+  /** The HTML that says what the probe does, with its maximum. The page writes it with no escape. */
+  descriptionHtml: string;
   /** The HTML of each field of the form. */
   fields: string[];
 }
@@ -71,21 +72,21 @@ const LIMIT_PROBES: LimitProbe[] = [
     kind: "sleep",
     route: "/sleep",
     title: "Maximum request duration",
-    description: `The server waits, then answers. If the platform stops the request first, the result shows after how long. Maximum ${formatCount(MAX_SLEEP_MS)} ms (${MAX_SLEEP_MS / 60_000} minutes).`,
+    descriptionHtml: `The server waits, then answers. If the platform stops the request first, the result shows after how long. Maximum ${formatCount(MAX_SLEEP_MS)} ms (${MAX_SLEEP_MS / 60_000} minutes).`,
     fields: [renderNumberField({ id: "probe-sleep-ms", name: "ms", label: "Wait", unit: "ms", max: MAX_SLEEP_MS, value: 10_000 })],
   },
   {
     kind: "stream",
     route: "/stream",
     title: "Streaming",
-    description: `The server sends one chunk every 500 ms. The result shows if the chunks arrive one at a time or all at the end. Maximum ${formatCount(MAX_STREAM_MS)} ms (${MAX_STREAM_MS / 60_000} minutes).`,
+    descriptionHtml: `The server sends one chunk every 500 ms. The result shows if the chunks arrive one at a time or all at the end. Maximum ${formatCount(MAX_STREAM_MS)} ms (${MAX_STREAM_MS / 60_000} minutes).`,
     fields: [`<input type="hidden" name="interval" value="500">`, renderNumberField({ id: "probe-stream-ms", name: "ms", label: "Duration", unit: "ms", max: MAX_STREAM_MS, value: 5000 })],
   },
   {
     kind: "size",
     route: "/size",
     title: "Maximum response size",
-    description: `The server sends a body of the requested size. The result shows how many bytes arrive. Maximum ${formatCount(MAX_SIZE_BYTES)} bytes (${formatBytes(MAX_SIZE_BYTES)}).`,
+    descriptionHtml: `The server sends a body of the requested size. The result shows how many bytes arrive. Maximum ${formatCount(MAX_SIZE_BYTES)} bytes (${formatBytes(MAX_SIZE_BYTES)}).`,
     fields: [renderNumberField({ id: "probe-size-bytes", name: "bytes", label: "Size", unit: "bytes", max: MAX_SIZE_BYTES, value: 5_000_000 })],
   },
   {
@@ -93,7 +94,7 @@ const LIMIT_PROBES: LimitProbe[] = [
     route: WEBSOCKET_PATH,
     isScriptOnly: true,
     title: "WebSocket upgrade",
-    description: `The page opens a WebSocket to <span class="vbg-mono">${WEBSOCKET_PATH}</span> and sends 3 messages, which the server sends back. The connection closes after ${MAX_WEBSOCKET_MS / 1000} s or ${MAX_WEBSOCKET_MESSAGES} messages.`,
+    descriptionHtml: `The page opens a WebSocket to <span class="vbg-mono">${WEBSOCKET_PATH}</span> and sends 3 messages, which the server sends back. The connection closes after ${MAX_WEBSOCKET_MS / 1000} s or ${MAX_WEBSOCKET_MESSAGES} messages.`,
     fields: [],
   },
 ];
@@ -129,16 +130,20 @@ export function renderPage({ collectedAt, sections }: Snapshot, view: PageView, 
   const hasQuery = Boolean(query);
 
   // Each section with the filter result of its rows: `true` for a row that matches the filter. With no filter, each row matches.
-  const filtered = sections.map((section) => ({ section, matches: section.rows.map((row) => !hasQuery || toSearchText(row).includes(query)) }));
+  // The browser script filters with the same function when the reader types.
+  const filtered = sections.map((section) => {
+    const matches = section.rows.map((row) => clientMatchesFilter(row.label, row.value || EMPTY_TEXT, query));
+
+    return { section, matches, matchCount: matches.filter(Boolean).length };
+  });
   const rowCount = sections.reduce((sum, section) => sum + section.rows.length, 0);
-  const matchCount = filtered.reduce((sum, { matches }) => sum + matches.filter(Boolean).length, 0);
+  const matchCount = filtered.reduce((sum, section) => sum + section.matchCount, 0);
   const countText = hasQuery ? `${formatCount(matchCount)} of ${formatCount(rowCount)}` : `${formatCount(rowCount)} rows`;
 
-  const navItems = filtered.map(({ section, matches }) => {
-    const count = matches.filter(Boolean).length;
-
-    return `<li><a href="#${section.id}" data-nav="${section.id}" data-empty="${count === 0}"><span>${section.title}</span><span class="vbg-custom-nav-count" data-nav-count>${count}</span></a></li>`;
-  });
+  const navItems = filtered.map(
+    ({ section, matchCount: count }) =>
+      `<li><a href="#${section.id}" data-nav="${section.id}" data-empty="${count === 0}"><span>${section.title}</span><span class="vbg-custom-nav-count" data-nav-count>${count}</span></a></li>`,
+  );
   // The probes are not rows, so the filter shows no probe.
   const probesNav = `<li><a href="#${PROBES_SECTION_ID}" data-nav="${PROBES_SECTION_ID}" data-empty="${hasQuery}"><span>Limit probes</span><span class="vbg-custom-nav-count" data-nav-count data-total="${LIMIT_PROBES.length}">${hasQuery ? 0 : LIMIT_PROBES.length}</span></a></li>`;
 
@@ -265,19 +270,6 @@ function toViewHref(view: PageView): string {
 }
 
 /**
- * Returns the text of a row that the filter examines. The browser script examines the same text, which it reads from the page.
- *
- * @param row The row.
- * @returns The label and the shown value in small letters.
- *
- * @example
- * toSearchText({ label: "PATH", value: "/usr/bin" }); // "path\n/usr/bin"
- */
-function toSearchText(row: Row): string {
-  return `${row.label}\n${row.value || EMPTY_TEXT}`.toLowerCase();
-}
-
-/**
  * Renders one item of the summary. The value links to the row with the full value.
  *
  * @param item The item.
@@ -288,8 +280,8 @@ function toSearchText(row: Row): string {
  */
 function renderSummaryItem(item: SummaryItem): string {
   // An item that a probe fills keeps one line for its detail, so the result of the probe moves no content.
-  const probeAttribute = item.probe ? ` data-probe-summary="${item.probe}"` : "";
-  const detailClass = item.probe ? "vbg-custom-summary-detail vbg-custom-fit" : "vbg-custom-summary-detail";
+  const probeAttribute = item.probeKey ? ` data-probe-summary="${item.probeKey}"` : "";
+  const detailClass = item.probeKey ? "vbg-custom-summary-detail vbg-custom-fit" : "vbg-custom-summary-detail";
 
   return `<div class="vbg-custom-summary-item">
 <dt>${escapeHtml(item.label)}</dt>
@@ -308,13 +300,13 @@ function renderSummaryItem(item: SummaryItem): string {
  * @example
  * renderSection(section, { matches: section.rows.map(() => true), isCollapsed: false, hasQuery: false });
  */
-function renderSection({ id, title, keyLabel, rows, mono, probe }: Section, { matches, isCollapsed, hasQuery }: RenderSectionOptions): string {
+function renderSection({ id, title, keyLabel, rows, hasIdentifierLabels, probePanel }: Section, { matches, isCollapsed, hasQuery }: RenderSectionOptions): string {
   // A filter opens each section, so that each match shows. The browser script reads the collapsed state from the section,
   // to keep the state in the URL and to close the section again after the filter.
   const isOpen = hasQuery || !isCollapsed;
   const collapsedState = isCollapsed ? ` data-was-open="false"` : "";
-  const valueClass = mono ? "vbg-custom-value vbg-mono" : "vbg-custom-value";
-  const keyClass = mono ? "vbg-custom-key vbg-mono" : "vbg-custom-key";
+  const valueClass = hasIdentifierLabels ? "vbg-custom-value vbg-mono" : "vbg-custom-value";
+  const keyClass = hasIdentifierLabels ? "vbg-custom-key vbg-mono" : "vbg-custom-key";
   const rowIds = toRowIds(id, rows);
   const matchCount = matches.filter(Boolean).length;
   const countText = hasQuery ? `${matchCount} of ${rows.length} rows` : `${rows.length} rows`;
@@ -323,17 +315,17 @@ function renderSection({ id, title, keyLabel, rows, mono, probe }: Section, { ma
     .map((row, index) => {
       const rowId = rowIds[index] ?? "";
       const hidden = matches[index] ? "" : " hidden";
-      const probeValue = row.probe ? ` data-probe-value="${row.probe}"` : "";
+      const probeValue = row.probeKey ? ` data-probe-value="${row.probeKey}"` : "";
 
       return `<tr id="${rowId}" class="vbg-custom-row" data-row${hidden}><th scope="row" class="${keyClass}"><a href="#${rowId}" class="vbg-custom-anchor">${escapeHtml(row.label)}</a></th><td class="${valueClass}"${probeValue}>${renderValue(row)}</td><td class="vbg-custom-actions" data-actions></td></tr>`;
     })
     .join("\n");
 
-  const panel = probe
+  const panel = probePanel
     ? `<div class="vbg-custom-probe" data-probe-panel>
-<p class="vbg-helper">${escapeHtml(probe.description)}</p>
+<p class="vbg-helper">${escapeHtml(probePanel.description)}</p>
 <div class="vbg-custom-probe-controls">
-<a class="vbg-button" href="${probe.route}" data-action="run-probe" data-timeout-seconds="${OUTBOUND_TIMEOUT_MS / 1000}">${escapeHtml(probe.action)}</a>
+<a class="vbg-button" href="${probePanel.route}" data-action="run-probe" data-timeout-seconds="${OUTBOUND_TIMEOUT_MS / 1000}">${escapeHtml(probePanel.action)}</a>
 </div>
 <p class="vbg-custom-probe-status" role="status" data-probe-status>Not run. With no script, the button opens the JSON result.</p>
 </div>`
@@ -374,7 +366,7 @@ ${body}
  * renderValue({ label: "Total", value: "16.00 GiB", hint: "17,179,869,184 bytes" }); // '<span title="17,179,869,184 bytes">16.00 GiB</span>'
  */
 function renderValue(row: Row): string {
-  if (row.probe) {
+  if (row.probeKey) {
     return `<div class="vbg-custom-reserved vbg-custom-empty" data-value>${escapeHtml(row.value)}</div>`;
   }
 
@@ -442,7 +434,7 @@ function renderLimitProbe(probe: LimitProbe): string {
   return `<form class="vbg-custom-probe" method="get" action="${probe.route}" data-probe-form="${probe.kind}"${scriptOnly}>
 <div class="vbg-custom-probe-text">
 <h3 class="vbg-heading-16">${probe.title}</h3>
-<p class="vbg-helper">${probe.description}</p>
+<p class="vbg-helper">${probe.descriptionHtml}</p>
 </div>
 <div class="vbg-custom-probe-controls">
 ${[...probe.fields, `<button type="submit">Run</button>`].join("\n")}
@@ -475,5 +467,5 @@ function renderNumberField({ id, name, label, unit, max, value }: NumberField): 
  * toRowIds("env", [{ label: "PATH", value: "/usr/bin" }]); // ["env-PATH"]
  */
 function toRowIds(sectionId: string, rows: Row[]): string[] {
-  return toUniqueNames(rows.map((row) => `${sectionId}-${row.label.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "")}`));
+  return toUniqueNames(rows.map((row) => toRowId(sectionId, row.label)));
 }
