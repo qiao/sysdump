@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node server.ts",
     "dev": "node --watch server.ts",
+    "test": "node --test server.test.ts",
     "typecheck": "tsc"
   },
   "devDependencies": {
