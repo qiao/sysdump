@@ -618,6 +618,11 @@ describe("the redacted view", () => {
   const secrets = {
     byName: "marker-secret-by-name",
     urlPassword: "marker-url-password",
+    // A password with the character @, in 2 parts, because a redaction that stops at the first @ shows the second part.
+    urlPasswordStart: "marker-password-start",
+    urlPasswordEnd: "marker-password-end",
+    // The value of a variable whose name has a secret word with no separator, such as PGPASSWORD.
+    byJoinedName: "marker-secret-by-joined-name",
     bearer: "marker-bearer-0123456789",
     cookie: "marker-cookie-value",
     jwt,
@@ -634,6 +639,8 @@ describe("the redacted view", () => {
       SYSDUMP_PASSWORD: PASSWORD,
       EXAMPLE_API_TOKEN: secrets.byName,
       EXAMPLE_DATABASE_URL: `postgres://user:${secrets.urlPassword}@${plain.host}/app`,
+      EXAMPLE_CACHE_URL: `redis://user:${secrets.urlPasswordStart}@${secrets.urlPasswordEnd}@${plain.host}/0`,
+      PGPASSWORD: secrets.byJoinedName,
       EXAMPLE_SHAPES: `first ${secrets.jwt} then ${secrets.hex}`,
       EXAMPLE_PLAIN: plain.env,
       GIT_AUTHOR_NAME: plain.env,

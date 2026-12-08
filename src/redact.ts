@@ -1,13 +1,18 @@
 // The redacted view: the view of the sections that a person can share. The page, the JSON output, and the Markdown output use this one redaction.
 
-import type { Row, Section } from "./rows.ts";
 import { REDACTED } from "./config.ts";
 import type { JsonValue } from "./respond.ts";
+import type { Row, Section } from "./rows.ts";
 
-// The redacted view hides the value of a variable or a header whose name has one of these words.
+// The redacted view hides the value of a variable or a header whose name has one of these texts in any position, such as PGPASSWORD
+// or NGROK_AUTHTOKEN. Each text is long, so a name that has it by chance is rare.
+const SECRET_NAME_PARTS = ["apikey", "credential", "passphrase", "passwd", "password", "secret", "token"];
+
+// The redacted view also hides the value if one full word of the name is in this list. These words are short,
+// so a match in any position hides too much: "author" has "auth", and "monkey" has "key".
 const SECRET_NAME_WORDS: ReadonlySet<string> = new Set([
-  "apikey", "auth", "authorization", "bearer", "cert", "certificate", "cookie", "cookies", "credential", "credentials", "dsn", "jwt", "key", "keys",
-  "oidc", "otp", "pass", "passwd", "password", "private", "pwd", "salt", "secret", "secrets", "session", "sig", "signature", "token", "tokens",
+  "auth", "authorization", "bearer", "cert", "certificate", "cookie", "cookies", "dsn", "jwt", "key", "keys",
+  "oidc", "otp", "pass", "private", "pwd", "salt", "session", "sig", "signature",
 ]);
 
 // The sections where the label of a row is the name of a variable or a header.
@@ -21,8 +26,8 @@ const SECRET_SHAPES = [
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g,
   // The value of an Authorization header.
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-  // The password in a URL, such as postgres://user:password@host.
-  /(?<=:\/\/[^\s:/@]*:)[^\s@/]+(?=@)/g,
+  // The password in a URL, such as postgres://user:password@host. The password ends at the last @ before the path, because a password can have an @.
+  /(?<=:\/\/[^\s:/@]*:)[^\s/]+(?=@)/g,
   // Token formats of common services, which start with a fixed prefix.
   /\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -73,17 +78,21 @@ export function redactSections(sections: Section[]): Section[] {
  * Examines if the name of a variable or a header shows that its value is a secret.
  *
  * @param name The name, such as `DATABASE_PASSWORD`, `x-api-key`, or `sessionToken`.
- * @returns `true` if one word of the name is in the list of secret words.
+ * @returns `true` if the name has a long secret text in any position, or if one word of the name is a short secret word.
  *
  * @example
  * isSecretName("STRIPE_SECRET_KEY"); // true
+ * isSecretName("PGPASSWORD"); // true, because the name has "password"
  * isSecretName("GIT_AUTHOR_NAME"); // false, because "author" is a different word than "auth"
  */
 function isSecretName(name: string): boolean {
+  const lowerName = name.toLowerCase();
+  const hasSecretPart = SECRET_NAME_PARTS.some((part) => lowerName.includes(part));
+
   // Split at each character that is not a letter or a digit, and between a small letter and a capital letter.
   const words = name.split(/[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])/);
 
-  return words.some((word) => SECRET_NAME_WORDS.has(word.toLowerCase()));
+  return hasSecretPart || words.some((word) => SECRET_NAME_WORDS.has(word.toLowerCase()));
 }
 
 /**

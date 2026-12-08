@@ -44,7 +44,7 @@ Each start and each instance makes a different password. Set SYSDUMP_PASSWORD on
 
 ## Routes
 
-Each route needs a session. Each response has `Cache-Control: no-store`.
+Each route needs a session. Each response has `Cache-Control: no-store`, but `/style.css`, `/app.js`, and `/noscript.css` have `private, max-age=86400`.
 
 | Route | Result |
 |---|---|
@@ -136,7 +136,7 @@ The default view shows all values, because that is the purpose of the tool. The 
 
 The redacted view hides a value in 2 cases:
 
-1. The name of the environment variable or the header has a secret word, such as `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `AUTH`, `COOKIE`, or `SESSION`.
+1. The name of the environment variable or the header has `PASSWORD`, `SECRET`, `TOKEN`, or a similar long text in any position (such as `PGPASSWORD`), or has a short secret word as a full word, such as `KEY`, `AUTH`, `COOKIE`, or `SESSION`.
 2. The value has the shape of a secret in any section: a private key, a JSON Web Token, a `Bearer` or `Basic` credential, a password in a URL, or a long random text.
 
 IP addresses, hostnames, and paths still show. Read the text before you share it.
