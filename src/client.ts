@@ -601,7 +601,9 @@ export function clientFindEntries(text: string) {
     .filter((entry) => (terms.length === 0 ? entry.isSection : terms.every((term) => `${entry.title} ${entry.key} ${entry.value}`.toLowerCase().includes(term))))
     .map((entry) => {
       const key = entry.key.toLowerCase();
-      const rank = key === phrase ? 0 : key.startsWith(phrase) ? 1 : key.includes(phrase) ? 2 : 3;
+
+      // The rank is the position of the first condition that is true: 0 for the same text, 1 for the start of the key, 2 for a part of the key, 3 for a value.
+      const rank = [key === phrase, key.startsWith(phrase), key.includes(phrase), true].indexOf(true);
 
       return { entry, rank: entry.isSection ? rank - 0.5 : rank };
     })

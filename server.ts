@@ -4,7 +4,8 @@
 import { createServer } from "node:http";
 
 import { loadAssets } from "./src/assets.ts";
-import { collectSections, countRequest, markListening, type Snapshot } from "./src/collect.ts";
+import { collectSections, countRequest, markListening } from "./src/collect.ts";
+import { type Snapshot } from "./src/rows.ts";
 import { HOST, PORT, SIGN_IN_PATH } from "./src/config.ts";
 import { readPageView, renderPage } from "./src/html.ts";
 import { toJsonSnapshot } from "./src/json.ts";

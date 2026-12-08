@@ -1,66 +1,27 @@
-// The collectors: one function for each section of the page. Each collector gives rows, and each row has the text for the page and the value for the JSON output.
+// The collectors: one function for each section of the page. src/linux.ts has the collectors of the Container and the Security sections.
 
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, readFile, rm, statfs, writeFile } from "node:fs/promises";
+import { rm, statfs, writeFile } from "node:fs/promises";
 import type { IncomingHttpHeaders } from "node:http";
 import os from "node:os";
 import { delimiter, join } from "node:path";
 import { getHeapStatistics } from "node:v8";
 
 import { SYSTEM_ROOT } from "./config.ts";
+import { CGROUP_MEMORY_LIMIT_LABEL, canAccess, getContainer, getSecurity, hasSystemPath, readSystemFile } from "./linux.ts";
 import { CLOCK_PROBE, CLOCK_SKEW_ROW, OUTBOUND_PROBE, getOutbound } from "./outbound.ts";
-import type { JsonValue } from "./respond.ts";
+import { absentRow, bytesRow, durationRow, findNumber, type Row, type Section } from "./rows.ts";
 import { hideSessionCookie } from "./sign-in.ts";
-import { formatBytes, formatCount, formatDuration, parseFields, toErrorCode } from "./text.ts";
+import { formatBytes, formatCount, parseFields, toErrorCode } from "./text.ts";
 
-/** A label and value pair that the page shows as one table row. */
-export interface Row {
-  label: string;
-  /** The text that the page shows. */
-  value: string;
-  /** The key in the JSON output. The default comes from the label. */
-  key?: string;
-  /** The machine value for the JSON output, such as a byte count. The default is `value`. */
-  raw?: JsonValue;
-  /** The exact value with its unit. The page shows it when the pointer is on the value. */
-  hint?: string;
-  /** `true` if the host does not have the source of the value. `value` then gives the reason. */
-  isAbsent?: boolean;
-  /** The name of the probe result that fills the row. The row has no data until the reader runs the probe, so the JSON and the Markdown output leave it out. */
-  probe?: string;
-}
-
-/** The on-demand action of a section. The page shows its button above the rows that the probe fills. */
-export interface ProbePanel {
-  /** The route that runs the probe and gives the JSON result. */
-  route: string;
-  /** The label of the button. */
-  action: string;
-  /** Says what the probe sends, and to which hosts. */
-  description: string;
-}
-
-/** One section of the page, and one object of the JSON output. */
-export interface Section {
-  /** The element ID of the section on the page, and its key in the JSON output. */
-  id: string;
-  title: string;
-  /** The heading of the label column. */
-  keyLabel: string;
-  rows: Row[];
-  /** `true` if each label is an identifier, such as a variable name. The page then shows the rows in the monospace font, and the JSON output keeps each label as its key. */
-  mono: boolean;
-  probe?: ProbePanel;
-}
-
-/** The data of the page for one request. */
-export interface Snapshot {
-  /** The time of the collection, in ISO 8601 form. */
-  collectedAt: string;
-  /** `true` if the secret values of the sections show as `[redacted]`. */
-  isRedacted: boolean;
-  sections: Section[];
+/** The space of the filesystem that holds a path. */
+interface FilesystemSpace {
+  /** The space that a user with no special rights can use. */
+  freeBytes: number;
+  totalBytes: number;
+  /** The name of the filesystem type, such as `ext4`. */
+  type: string;
 }
 
 /** The ID of this process. A platform that starts a second instance gives a different ID and a lower request count. */
@@ -69,11 +30,29 @@ export const INSTANCE_ID = randomBytes(6).toString("hex");
 // The times of the life of this process in milliseconds, and the count of its requests.
 const instance = { startedAt: Date.now() - process.uptime() * 1000, listeningAt: 0, firstRequestAt: 0, requestCount: 0 };
 
-// The label of the memory limit in the Container section. It names its source, because the Memory section has the "Memory limit" row.
-const CGROUP_MEMORY_LIMIT_LABEL = "cgroup memory limit";
-
 // The diagnostic report does not change while the process runs, and Node.js uses 10 ms to build it, so the server reads the report one time.
 const GLIBC_VERSION = getLibc(process.report.getReport());
+
+// The names of the filesystem types that `statfs` returns as a number.
+const FILESYSTEM_TYPES: ReadonlyMap<number, string> = new Map([
+  [0x1a, "apfs"],
+  [0x6969, "nfs"],
+  [0x9fa0, "proc"],
+  [0xef53, "ext4"],
+  [0x01021994, "tmpfs"],
+  [0x2fc12fc1, "zfs"],
+  [0x58465342, "xfs"],
+  [0x65735546, "fuse"],
+  [0x73717368, "squashfs"],
+  [0x794c7630, "overlayfs"],
+  [0x9123683e, "btrfs"],
+]);
+
+// The device files and the driver file that show a GPU on Linux.
+const GPU_PATHS = ["/dev/nvidia0", "/dev/nvidiactl", "/proc/driver/nvidia/version", "/dev/dri/renderD128", "/dev/kfd"];
+
+// The page shows which of these programs the PATH of the process has.
+const BINARIES = ["sh", "bash", "git", "curl", "wget", "tar", "unzip", "openssl", "ssh", "python3", "python", "node", "npm", "pnpm", "yarn", "bun", "deno", "go", "ruby", "java", "gcc", "make", "docker", "ffmpeg", "nvidia-smi"];
 
 /**
  * Collects each section of the page for one request, in the order of the page. The values are not redacted.
@@ -138,50 +117,6 @@ export function markListening(): void {
 }
 
 /**
- * Returns the rows of a section that hold data. A probe row has no data until the reader runs the probe in the page,
- * so the JSON output and the Markdown output leave it out.
- *
- * @param section The section.
- * @returns The rows with no probe row.
- *
- * @example
- * getDataRows(clockSection).some((row) => row.label === "Clock skew"); // false
- */
-export function getDataRows(section: Section): Row[] {
-  return section.rows.filter((row) => row.probe === undefined);
-}
-
-/**
- * Finds the machine value of a row, if the value is a number.
- *
- * @param rows The rows of one section.
- * @param label The label of the row.
- * @returns The number, or `undefined` if the section has no such row or the row has no number, such as a limit that does not apply.
- *
- * @example
- * findNumber(containerRows, "CPU quota"); // 0.5
- */
-export function findNumber(rows: Row[], label: string): number | undefined {
-  const raw = rows.find((row) => row.label === label)?.raw;
-
-  return typeof raw === "number" ? raw : undefined;
-}
-
-/**
- * Builds a row for a value that the host cannot give. The JSON output gets `null`.
- *
- * @param label The label of the row.
- * @param reason The reason, which the page shows after "Not available: ".
- * @returns The row.
- *
- * @example
- * absentRow("Seccomp mode", "/proc/self/status exists only on Linux");
- */
-function absentRow(label: string, reason: string): Row {
-  return { label, value: `Not available: ${reason}`, isAbsent: true };
-}
-
-/**
  * Collects the request headers, with no session token.
  *
  * @param headers The request headers.
@@ -206,79 +141,6 @@ function getHeaders(headers: IncomingHttpHeaders): Row[] {
  */
 function getCpus(): Row[] {
   return os.cpus().map((cpu, index) => ({ label: `cpu${index}`, value: `${cpu.model} at ${cpu.speed} MHz` }));
-}
-
-/**
- * Builds a row for a byte count. The page shows a binary unit, and the JSON output gets the exact count.
- *
- * @param label The label of the row.
- * @param bytes The byte count.
- * @returns The row.
- *
- * @example
- * bytesRow("Total", 17179869184); // { label: "Total", value: "16.00 GiB", raw: 17179869184, hint: "17,179,869,184 bytes" }
- */
-function bytesRow(label: string, bytes: number): Row {
-  return { label, value: formatBytes(bytes), raw: bytes, hint: `${formatCount(bytes)} bytes` };
-}
-
-/**
- * Builds a row for a duration. The page shows days, hours, minutes, and seconds, and the JSON output gets the seconds.
- *
- * @param label The label of the row.
- * @param seconds The duration in seconds.
- * @returns The row.
- *
- * @example
- * durationRow("Uptime", 3725.4); // { label: "Uptime", value: "1h 2m 5s", raw: 3725.4, hint: "3,725.4 seconds" }
- */
-function durationRow(label: string, seconds: number): Row {
-  return { label, value: formatDuration(seconds), raw: seconds, hint: `${formatCount(seconds)} seconds` };
-}
-
-/**
- * Reads a system file, such as a file in `/proc` or `/sys`. These files exist only on Linux.
- *
- * @param path The absolute path of the file.
- * @returns The content with no space at the ends, or `undefined` if the host does not have the file or the process cannot read it.
- *
- * @example
- * const status = await readSystemFile("/proc/self/status");
- */
-async function readSystemFile(path: string): Promise<string | undefined> {
-  try {
-    return (await readFile(`${SYSTEM_ROOT}${path}`, "utf8")).trim();
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Examines if a system path exists. The function does not read the path, so it also works for a device file.
- *
- * @param path The absolute path.
- * @returns `true` if the path exists.
- *
- * @example
- * const isInDocker = await hasSystemPath("/.dockerenv");
- */
-function hasSystemPath(path: string): Promise<boolean> {
-  return canAccess(`${SYSTEM_ROOT}${path}`, constants.F_OK);
-}
-
-/**
- * Returns the content of the first of some system files that the process can read.
- *
- * @param paths The absolute paths, in the order of preference.
- * @returns The content of the first file, or `undefined` if the process can read none of them.
- *
- * @example
- * const cpuMax = await readFirstSystemFile(["/sys/fs/cgroup/app/cpu.max", "/sys/fs/cgroup/cpu.max"]);
- */
-async function readFirstSystemFile(paths: string[]): Promise<string | undefined> {
-  const contents = await Promise.all(paths.map(readSystemFile));
-
-  return contents.find((content) => content !== undefined);
 }
 
 /**
@@ -466,30 +328,6 @@ function getMemory(containerRows: Row[]): Row[] {
   ];
 }
 
-/** The space of the filesystem that holds a path. */
-interface FilesystemSpace {
-  /** The space that a user with no special rights can use. */
-  freeBytes: number;
-  totalBytes: number;
-  /** The name of the filesystem type, such as `ext4`. */
-  type: string;
-}
-
-// The names of the filesystem types that `statfs` returns as a number.
-const FILESYSTEM_TYPES: ReadonlyMap<number, string> = new Map([
-  [0x1a, "apfs"],
-  [0x6969, "nfs"],
-  [0x9fa0, "proc"],
-  [0xef53, "ext4"],
-  [0x01021994, "tmpfs"],
-  [0x2fc12fc1, "zfs"],
-  [0x58465342, "xfs"],
-  [0x65735546, "fuse"],
-  [0x73717368, "squashfs"],
-  [0x794c7630, "overlayfs"],
-  [0x9123683e, "btrfs"],
-]);
-
 /**
  * Collects the filesystem data: the mount mode of the root, and for each path the result of a test write and the free space.
  *
@@ -595,334 +433,6 @@ async function readSpace(path: string): Promise<FilesystemSpace | undefined> {
   }
 }
 
-const CGROUP_ROOT = "/sys/fs/cgroup";
-
-// A cgroup v1 file with no limit holds a number near 2^63, so a larger value than this number is not a real limit.
-const MAX_REAL_LIMIT_BYTES = 2 ** 60;
-
-// The file of each cgroup value below the cgroup directory. cgroup v2 has the CPU quota in `cpu.max`, and cgroup v1 has it in 2 files.
-const CGROUP_V2_FILES = { memoryLimit: "memory.max", memoryUsage: "memory.current", swapLimit: "memory.swap.max", processLimit: "pids.max" };
-const CGROUP_V1_FILES = {
-  memoryLimit: "memory/memory.limit_in_bytes",
-  memoryUsage: "memory/memory.usage_in_bytes",
-  swapLimit: "memory/memory.memsw.limit_in_bytes",
-  processLimit: "pids/pids.max",
-};
-
-/**
- * Collects the container data: the container marker, the cgroup limits, and the hypervisor hint.
- *
- * @returns The rows of the Container section.
- *
- * @example
- * const rows = await getContainer();
- */
-async function getContainer(): Promise<Row[]> {
-  const [runtime, cgroupRows, hypervisor, init, commandLine] = await Promise.all([
-    getContainerRuntime(),
-    getCgroupRows(),
-    getHypervisor(),
-    readSystemFile("/proc/1/comm"),
-    readSystemFile("/proc/cmdline"),
-  ]);
-
-  return [
-    runtime,
-    ...cgroupRows,
-    hypervisor,
-    init === undefined ? absentRow("PID 1", "/proc/1/comm exists only on Linux") : { label: "PID 1", key: "pid1", value: init },
-    commandLine === undefined ? absentRow("Kernel command line", "/proc/cmdline exists only on Linux") : { label: "Kernel command line", value: commandLine },
-  ];
-}
-
-/**
- * Finds the container runtime from its marker file or its environment variable.
- *
- * @returns The "Container runtime" row.
- *
- * @example
- * const row = await getContainerRuntime(); // { label: "Container runtime", value: "Docker (/.dockerenv exists)", raw: "docker" }
- */
-async function getContainerRuntime(): Promise<Row> {
-  const label = "Container runtime";
-  const [hasDockerFile, hasPodmanFile] = await Promise.all([hasSystemPath("/.dockerenv"), hasSystemPath("/run/.containerenv")]);
-
-  if (hasDockerFile) {
-    return { label, value: "Docker (/.dockerenv exists)", raw: "docker" };
-  }
-
-  if (hasPodmanFile) {
-    return { label, value: "Podman (/run/.containerenv exists)", raw: "podman" };
-  }
-
-  if (process.env.KUBERNETES_SERVICE_HOST) {
-    return { label, value: "Kubernetes (KUBERNETES_SERVICE_HOST is set)", raw: "kubernetes" };
-  }
-
-  return { label, value: "Not found: no container marker file and no Kubernetes variable", raw: null };
-}
-
-/**
- * Collects the cgroup version and the limits of the cgroup of this process.
- *
- * @returns The cgroup rows. On a host with no cgroup, each row says that the source is not available.
- *
- * @example
- * const rows = await getCgroupRows(); // The "CPU quota" row has the raw value 0.5 for "50000 100000" in cpu.max.
- */
-async function getCgroupRows(): Promise<Row[]> {
-  const membership = await readSystemFile("/proc/self/cgroup");
-
-  if (membership === undefined) {
-    const reason = "/proc/self/cgroup exists only on Linux";
-
-    return ["cgroup version", "cgroup path", "CPU quota", CGROUP_MEMORY_LIMIT_LABEL, "Memory in use", "Swap limit", "Process limit"].map((label) => absentRow(label, reason));
-  }
-
-  // cgroup v2 has one line that starts with "0::". cgroup v1 has one line for each controller.
-  const unifiedPath = membership.split("\n").find((line) => line.startsWith("0::"))?.slice(3);
-  const isV2 = unifiedPath !== undefined && (await hasSystemPath(`${CGROUP_ROOT}/cgroup.controllers`));
-  const files = isV2 ? CGROUP_V2_FILES : CGROUP_V1_FILES;
-
-  // Without a cgroup namespace, the files of the process are in the directory of its cgroup path, so that directory comes first.
-  const directories = isV2 ? [`${CGROUP_ROOT}${unifiedPath === "/" ? "" : unifiedPath}`, CGROUP_ROOT] : [CGROUP_ROOT];
-  const read = (file: string) => readFirstSystemFile(directories.map((directory) => `${directory}/${file}`));
-
-  const [cpuQuota, memoryLimit, memoryUsage, swapLimit, processLimit] = await Promise.all([
-    isV2 ? read("cpu.max").then((content) => content?.split(" ")) : readV1CpuQuota(),
-    read(files.memoryLimit),
-    read(files.memoryUsage),
-    read(files.swapLimit),
-    read(files.processLimit),
-  ]);
-
-  return [
-    { label: "cgroup version", value: isV2 ? "2" : "1", raw: isV2 ? 2 : 1 },
-    { label: "cgroup path", value: isV2 ? unifiedPath : membership.replaceAll("\n", "; ") },
-    cpuQuotaRow(cpuQuota),
-    cgroupBytesRow(CGROUP_MEMORY_LIMIT_LABEL, memoryLimit),
-    cgroupBytesRow("Memory in use", memoryUsage),
-    cgroupBytesRow("Swap limit", swapLimit),
-    cgroupCountRow("Process limit", processLimit),
-  ];
-}
-
-/**
- * Reads the CPU quota and the period of cgroup v1.
- *
- * @returns The quota and the period in microseconds as text, or `undefined` if the process cannot read the files.
- *
- * @example
- * const quota = await readV1CpuQuota(); // ["50000", "100000"]
- */
-async function readV1CpuQuota(): Promise<string[] | undefined> {
-  const [quota, period] = await Promise.all([readSystemFile(`${CGROUP_ROOT}/cpu/cpu.cfs_quota_us`), readSystemFile(`${CGROUP_ROOT}/cpu/cpu.cfs_period_us`)]);
-
-  if (quota === undefined || period === undefined) {
-    return undefined;
-  }
-
-  return [quota, period];
-}
-
-/**
- * Builds the "CPU quota" row from the quota and the period of the cgroup.
- *
- * @param fields The quota and the period in microseconds. The quota is `max` (cgroup v2) or `-1` (cgroup v1) when no limit applies.
- * @returns The row. The raw value is the count of CPUs that the process can use, or `null` for no limit.
- *
- * @example
- * cpuQuotaRow(["50000", "100000"]); // value: "0.50 CPU (50,000 of each 100,000 microseconds)", raw: 0.5
- */
-function cpuQuotaRow(fields: string[] | undefined): Row {
-  const label = "CPU quota";
-
-  if (!fields) {
-    return absentRow(label, "the cgroup of this process has no CPU quota file");
-  }
-
-  const [quota = "", period = ""] = fields;
-  const hasNoLimit = quota === "max" || Number(quota) <= 0;
-
-  if (hasNoLimit) {
-    return { label, value: "No limit", raw: null };
-  }
-
-  const cpus = Number(quota) / Number(period);
-
-  return { label, value: `${cpus.toFixed(2)} CPU (${formatCount(Number(quota))} of each ${formatCount(Number(period))} microseconds)`, raw: cpus };
-}
-
-/**
- * Builds a row for a cgroup file that holds a byte count or `max`.
- *
- * @param label The label of the row.
- * @param content The content of the file, or `undefined` if the process cannot read the file.
- * @returns The row. The raw value is the byte count, or `null` for no limit.
- *
- * @example
- * cgroupBytesRow("Memory limit", "268435456"); // value: "256.00 MiB", raw: 268435456
- */
-function cgroupBytesRow(label: string, content: string | undefined): Row {
-  if (content === undefined) {
-    return absentRow(label, "the cgroup of this process has no file for this value");
-  }
-
-  const hasNoLimit = content === "max" || Number(content) > MAX_REAL_LIMIT_BYTES;
-
-  if (hasNoLimit) {
-    return { label, value: "No limit", raw: null };
-  }
-
-  return bytesRow(label, Number(content));
-}
-
-/**
- * Builds a row for a cgroup file that holds a count or `max`.
- *
- * @param label The label of the row.
- * @param content The content of the file, or `undefined` if the process cannot read the file.
- * @returns The row. The raw value is the count, or `null` for no limit.
- *
- * @example
- * cgroupCountRow("Process limit", "1024"); // value: "1,024", raw: 1024
- */
-function cgroupCountRow(label: string, content: string | undefined): Row {
-  if (content === undefined) {
-    return absentRow(label, "the cgroup of this process has no file for this value");
-  }
-
-  if (content === "max") {
-    return { label, value: "No limit", raw: null };
-  }
-
-  return { label, value: formatCount(Number(content)), raw: Number(content) };
-}
-
-// gVisor reports this fixed build text in /proc/version for each sandbox.
-const GVISOR_VERSION_TEXT = "Sun Jan 10 15:06:54 PST 2016";
-
-/**
- * Finds a hint of the hypervisor or the sandbox that runs the host. The result is a hint, because a platform can hide each marker.
- *
- * @returns The "Hypervisor hint" row.
- *
- * @example
- * const row = await getHypervisor(); // value: "Firecracker or a different microVM (the kernel command line has virtio_mmio devices)"
- */
-async function getHypervisor(): Promise<Row> {
-  const label = "Hypervisor hint";
-  const [version, commandLine, vendor, product, xenType, cpuInfo] = await Promise.all(
-    ["/proc/version", "/proc/cmdline", "/sys/class/dmi/id/sys_vendor", "/sys/class/dmi/id/product_name", "/sys/hypervisor/type", "/proc/cpuinfo"].map(readSystemFile),
-  );
-
-  if (version === undefined) {
-    return absentRow(label, "/proc/version exists only on Linux");
-  }
-
-  if (version.includes(GVISOR_VERSION_TEXT)) {
-    return { label, value: "gVisor (/proc/version has the fixed build text of gVisor)", raw: "gvisor" };
-  }
-
-  if (commandLine?.includes("virtio_mmio.device=")) {
-    return { label, value: "Firecracker or a different microVM (the kernel command line has virtio_mmio devices)", raw: "firecracker" };
-  }
-
-  if (vendor !== undefined || product !== undefined) {
-    const name = [vendor, product].filter(Boolean).join(" ");
-
-    return { label, value: `${name} (from /sys/class/dmi/id)`, raw: name };
-  }
-
-  if (xenType !== undefined) {
-    return { label, value: `${xenType} (from /sys/hypervisor/type)`, raw: xenType };
-  }
-
-  // The x86 kernel sets this CPU flag in a virtual machine. An ARM kernel has no such flag.
-  const hasHypervisorFlag = cpuInfo !== undefined && /^flags\s*:.*\bhypervisor\b/m.test(cpuInfo);
-
-  if (hasHypervisorFlag) {
-    return { label, value: "A virtual machine of an unknown type (the CPU has the hypervisor flag)", raw: "unknown" };
-  }
-
-  return { label, value: "Not found: /proc and /sys have no hypervisor marker", raw: null };
-}
-
-// The Linux capabilities, in the order of their bit numbers.
-const CAPABILITIES = [
-  "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
-  "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE",
-  "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE",
-  "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF",
-  "CHECKPOINT_RESTORE",
-];
-
-const SECCOMP_MODES: ReadonlyMap<string, string> = new Map([
-  ["0", "Off"],
-  ["1", "Strict"],
-  ["2", "Filter"],
-]);
-
-/**
- * Collects the security context of the process: the user, seccomp, and the capabilities.
- *
- * @returns The rows of the Security section.
- *
- * @example
- * const rows = await getSecurity();
- */
-async function getSecurity(): Promise<Row[]> {
-  const [status, lsmLabel] = await Promise.all([readSystemFile("/proc/self/status"), readSystemFile("/proc/self/attr/current")]);
-  const fields = new Map(parseFields(status ?? "", ":"));
-  const reason = "/proc/self/status exists only on Linux";
-  const seccomp = fields.get("Seccomp");
-  const noNewPrivileges = fields.get("NoNewPrivs");
-
-  // getuid and the other functions do not exist on Windows.
-  const userId = process.getuid?.();
-  const groupId = process.getgid?.();
-  const groups = process.getgroups?.();
-
-  return [
-    userId === undefined ? absentRow("User ID", "this platform has no user ID") : { label: "User ID", value: `${userId}${userId === 0 ? " (root)" : ""}`, raw: userId },
-    groupId === undefined ? absentRow("Group ID", "this platform has no group ID") : { label: "Group ID", value: String(groupId), raw: groupId },
-    groups === undefined ? absentRow("Supplementary groups", "this platform has no group IDs") : { label: "Supplementary groups", value: groups.join(", ") || "None", raw: groups },
-    seccomp === undefined ? absentRow("Seccomp mode", reason) : { label: "Seccomp mode", value: `${SECCOMP_MODES.get(seccomp) ?? "Unknown"} (mode ${seccomp})`, raw: Number(seccomp) },
-    noNewPrivileges === undefined ? absentRow("No new privileges", reason) : { label: "No new privileges", value: noNewPrivileges === "1" ? "On" : "Off", raw: noNewPrivileges === "1" },
-    capabilityRow("Effective capabilities", fields.get("CapEff"), reason),
-    capabilityRow("Permitted capabilities", fields.get("CapPrm"), reason),
-    capabilityRow("Bounding capabilities", fields.get("CapBnd"), reason),
-    lsmLabel === undefined ? absentRow("Security module label", "/proc/self/attr/current exists only on Linux") : { label: "Security module label", value: lsmLabel.replaceAll("\0", "") },
-  ];
-}
-
-/**
- * Builds a row for a capability set. The kernel gives the set as a hexadecimal bit mask.
- *
- * @param label The label of the row.
- * @param mask The bit mask from `/proc/self/status`, or `undefined` if the host does not have the file.
- * @param reason The reason that the page shows when the mask is absent.
- * @returns The row. The raw value is the list of the capability names.
- *
- * @example
- * capabilityRow("Effective capabilities", "0000000000000401", "..."); // value: "2: CHOWN, NET_BIND_SERVICE", raw: ["CHOWN", "NET_BIND_SERVICE"]
- */
-function capabilityRow(label: string, mask: string | undefined, reason: string): Row {
-  if (mask === undefined) {
-    return absentRow(label, reason);
-  }
-
-  const bits = BigInt(`0x${mask}`);
-  const names = CAPABILITIES.filter((_name, index) => (bits >> BigInt(index)) & 1n);
-  const hint = `Bit mask 0x${mask}`;
-
-  if (names.length === 0) {
-    return { label, value: "None", raw: names, hint };
-  }
-
-  return { label, value: `${names.length}: ${names.join(", ")}`, raw: names, hint };
-}
-
 /**
  * Collects the addresses of each network interface.
  *
@@ -1012,9 +522,6 @@ function readUserInfo() {
   }
 }
 
-// The device files and the driver file that show a GPU on Linux.
-const GPU_PATHS = ["/dev/nvidia0", "/dev/nvidiactl", "/proc/driver/nvidia/version", "/dev/dri/renderD128", "/dev/kfd"];
-
 /**
  * Collects the runtime data of Node.js: the flags, the features, the heap limit, and the GPU.
  *
@@ -1066,9 +573,6 @@ async function getGpu(): Promise<Row> {
   return { label, value: `Found: ${found.join(", ")}`, raw: found };
 }
 
-// The page shows which of these programs the PATH of the process has.
-const BINARIES = ["sh", "bash", "git", "curl", "wget", "tar", "unzip", "openssl", "ssh", "python3", "python", "node", "npm", "pnpm", "yarn", "bun", "deno", "go", "ruby", "java", "gcc", "make", "docker", "ffmpeg", "nvidia-smi"];
-
 /**
  * Finds each program of `BINARIES` in the PATH directories. The function starts no process.
  *
@@ -1089,24 +593,4 @@ async function getBinaries(): Promise<Row[]> {
       return path ? { label: name, value: path } : { label: name, value: "Not found in PATH", raw: null };
     }),
   );
-}
-
-/**
- * Examines if the process has a permission for a path.
- *
- * @param path The path.
- * @param mode The permission, such as `constants.X_OK` for the execute permission, or `constants.F_OK` to examine only if the path exists.
- * @returns `true` if the path exists and the process has the permission.
- *
- * @example
- * await canAccess("/usr/bin/git", constants.X_OK); // true
- */
-async function canAccess(path: string, mode: number): Promise<boolean> {
-  try {
-    await access(path, mode);
-
-    return true;
-  } catch {
-    return false;
-  }
 }

@@ -5,7 +5,7 @@ import { lookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import type { ProbePanel, Row } from "./collect.ts";
+import type { ProbePanel, Row } from "./rows.ts";
 import { MAX_OUTBOUND_BODY_CHARACTERS, NOT_RUN_TEXT, OUTBOUND_TIMEOUT_MS } from "./config.ts";
 import { formatCount, parseFields, toErrorCode } from "./text.ts";
 import { startProbe, startTimer } from "./probes.ts";

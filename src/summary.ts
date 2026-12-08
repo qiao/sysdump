@@ -2,7 +2,8 @@
 
 import os from "node:os";
 
-import { INSTANCE_ID, findNumber, type Row, type Section } from "./collect.ts";
+import { INSTANCE_ID } from "./collect.ts";
+import { findNumber, type Row, type Section } from "./rows.ts";
 import { NOT_RUN_TEXT } from "./config.ts";
 import type { JsonValue } from "./respond.ts";
 import { formatBytes, formatDuration } from "./text.ts";

@@ -1,9 +1,9 @@
 // The HTML page: the top bar, the navigation, the summary, one table for each section, and the limit probes.
 
-import type { Row, Section, Snapshot } from "./collect.ts";
 import { INSTANCE_ID } from "./collect.ts";
 import { EMPTY_TEXT, MAX_ACTIVE_PROBES, MAX_PROBES, MAX_SIZE_BYTES, MAX_SLEEP_MS, MAX_STREAM_MS, MAX_WEBSOCKET_MESSAGES, MAX_WEBSOCKET_MS, NOT_RUN_TEXT, OUTBOUND_TIMEOUT_MS, REDACTED, WEBSOCKET_PATH } from "./config.ts";
 import { isRedactedView } from "./redact.ts";
+import type { Row, Section, Snapshot } from "./rows.ts";
 import { buildSummary, type SummaryItem } from "./summary.ts";
 import { escapeHtml, formatBytes, formatCount, toUniqueNames } from "./text.ts";
 
@@ -42,6 +42,21 @@ interface LimitProbe {
   description: string;
   /** The HTML of each field of the form. */
   fields: string[];
+}
+
+/** The options of `renderSection`. */
+interface RenderSectionOptions {
+  /** For each row, `true` if the row matches the filter. */
+  matches: boolean[];
+  isOpen: boolean;
+  hasQuery: boolean;
+}
+
+/** The options of `renderLimitProbes`. */
+interface RenderLimitProbesOptions {
+  isOpen: boolean;
+  /** `true` if a filter is on. The section has no rows, so it does not show with a filter. */
+  isHidden: boolean;
 }
 
 // The page shows the first lines of a longer value, with a control that shows the full value.
@@ -94,46 +109,6 @@ export function readPageView(url: URL): PageView {
   const collapsed = (url.searchParams.get("collapsed") ?? "").split(",").filter(Boolean);
 
   return { isRedacted: isRedactedView(url), query: (url.searchParams.get("q") ?? "").trim(), collapsed: new Set(collapsed) };
-}
-
-/**
- * Builds the URL of the page for a view. The browser script builds the same URL when the reader changes the filter or collapses a section.
- *
- * @param view The view.
- * @returns The path of the page with the query of the view.
- *
- * @example
- * toViewHref({ isRedacted: true, query: "", collapsed: new Set() }); // "/?redact=1"
- */
-function toViewHref(view: PageView): string {
-  const query = new URLSearchParams();
-
-  if (view.isRedacted) {
-    query.set("redact", "1");
-  }
-
-  if (view.query) {
-    query.set("q", view.query);
-  }
-
-  if (view.collapsed.size > 0) {
-    query.set("collapsed", [...view.collapsed].join(","));
-  }
-
-  return query.size > 0 ? `/?${query}` : "/";
-}
-
-/**
- * Returns the text of a row that the filter examines. The browser script examines the same text, which it reads from the page.
- *
- * @param row The row.
- * @returns The label and the shown value in small letters.
- *
- * @example
- * toSearchText({ label: "PATH", value: "/usr/bin" }); // "path\n/usr/bin"
- */
-function toSearchText(row: Row): string {
-  return `${row.label}\n${row.value || EMPTY_TEXT}`.toLowerCase();
 }
 
 /**
@@ -261,6 +236,46 @@ ${renderLimitProbes({ isOpen: !view.collapsed.has(PROBES_SECTION_ID), isHidden: 
 }
 
 /**
+ * Builds the URL of the page for a view. The browser script builds the same URL when the reader changes the filter or collapses a section.
+ *
+ * @param view The view.
+ * @returns The path of the page with the query of the view.
+ *
+ * @example
+ * toViewHref({ isRedacted: true, query: "", collapsed: new Set() }); // "/?redact=1"
+ */
+function toViewHref(view: PageView): string {
+  const query = new URLSearchParams();
+
+  if (view.isRedacted) {
+    query.set("redact", "1");
+  }
+
+  if (view.query) {
+    query.set("q", view.query);
+  }
+
+  if (view.collapsed.size > 0) {
+    query.set("collapsed", [...view.collapsed].join(","));
+  }
+
+  return query.size > 0 ? `/?${query}` : "/";
+}
+
+/**
+ * Returns the text of a row that the filter examines. The browser script examines the same text, which it reads from the page.
+ *
+ * @param row The row.
+ * @returns The label and the shown value in small letters.
+ *
+ * @example
+ * toSearchText({ label: "PATH", value: "/usr/bin" }); // "path\n/usr/bin"
+ */
+function toSearchText(row: Row): string {
+  return `${row.label}\n${row.value || EMPTY_TEXT}`.toLowerCase();
+}
+
+/**
  * Renders one item of the summary. The value links to the row with the full value.
  *
  * @param item The item.
@@ -279,14 +294,6 @@ function renderSummaryItem(item: SummaryItem): string {
 <dd class="vbg-custom-summary-value vbg-custom-fit" title="${escapeHtml(item.value)}"${probeAttribute}><a href="${escapeHtml(item.href)}">${escapeHtml(item.value)}</a></dd>
 <dd class="${detailClass}">${escapeHtml(item.detail)}</dd>
 </div>`;
-}
-
-/** The options of `renderSection`. */
-interface RenderSectionOptions {
-  /** For each row, `true` if the row matches the filter. */
-  matches: boolean[];
-  isOpen: boolean;
-  hasQuery: boolean;
 }
 
 /**
@@ -382,13 +389,6 @@ function renderValue(row: Row): string {
   }
 
   return escapeHtml(row.value);
-}
-
-/** The options of `renderLimitProbes`. */
-interface RenderLimitProbesOptions {
-  isOpen: boolean;
-  /** `true` if a filter is on. The section has no rows, so it does not show with a filter. */
-  isHidden: boolean;
 }
 
 /**

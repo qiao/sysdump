@@ -1,6 +1,7 @@
 // The Markdown output of the snapshot, for a person who pastes it into an issue or a chat.
 
-import { INSTANCE_ID, getDataRows, type Row, type Snapshot } from "./collect.ts";
+import { INSTANCE_ID } from "./collect.ts";
+import { getDataRows, type Row, type Snapshot } from "./rows.ts";
 import { EMPTY_TEXT, REDACTED } from "./config.ts";
 
 /**

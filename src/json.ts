@@ -1,6 +1,6 @@
 // The JSON output of the snapshot, for a script that reads one value or compares 2 runtimes.
 
-import { getDataRows, type Row, type Section, type Snapshot } from "./collect.ts";
+import { getDataRows, type Row, type Section, type Snapshot } from "./rows.ts";
 import { CLOCK_PROBE, OUTBOUND_PROBE } from "./outbound.ts";
 import type { JsonValue } from "./respond.ts";
 import { buildSummary } from "./summary.ts";

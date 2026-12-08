@@ -1,6 +1,6 @@
 // The redacted view: the view of the sections that a person can share. The page, the JSON output, and the Markdown output use this one redaction.
 
-import type { Row, Section } from "./collect.ts";
+import type { Row, Section } from "./rows.ts";
 import { REDACTED } from "./config.ts";
 import type { JsonValue } from "./respond.ts";
 
