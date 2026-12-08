@@ -19,6 +19,19 @@ export interface RouteContext {
 export type Route = (context: RouteContext) => Promise<void> | void;
 
 /**
+ * Reads the URL of a request. The origin is a placeholder, because the server uses only the path and the query.
+ *
+ * @param request The request.
+ * @returns The URL, or `null` if the request target is not a correct URL, such as `//[`.
+ *
+ * @example
+ * readUrl(request)?.pathname; // "/json"
+ */
+export function readUrl(request: IncomingMessage): URL | null {
+  return URL.parse(request.url ?? "/", "http://localhost");
+}
+
+/**
  * Sends a plain text body.
  *
  * @param response The response.

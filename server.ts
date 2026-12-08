@@ -13,7 +13,7 @@ import { renderMarkdown } from "./src/markdown.ts";
 import { sendClockProbe, sendNetworkProbe } from "./src/outbound.ts";
 import { sendSizeProbe, sendSleepProbe, sendStreamProbe } from "./src/probes.ts";
 import { isRedactedView, redactSections } from "./src/redact.ts";
-import { sendJson, sendText, type Route, type RouteContext } from "./src/respond.ts";
+import { readUrl, sendJson, sendText, type Route, type RouteContext } from "./src/respond.ts";
 import { hasSafeTransport, hasSession, loadCredentials, sendSignInPage, signIn } from "./src/sign-in.ts";
 import { isWebSocketPath, refuseUpgrade, upgradeToWebSocket } from "./src/websocket.ts";
 
@@ -57,13 +57,19 @@ const assets = await loadAssets();
 // If a request has an `Upgrade` header for a path that is not the WebSocket probe, answer it as a request with no `Upgrade` header,
 // because a client such as `curl --http2` sends `Upgrade: h2c` with a request for the page. Node.js 24.9 and later read this option.
 const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (request, response) => {
-  const url = new URL(request.url ?? "/", "http://localhost");
-  const path = url.pathname;
+  const url = readUrl(request);
 
   // Keep the number of this request, because a request that comes during an await increases the count.
   const requestNumber = countRequest();
 
   Object.entries(SECURITY_HEADERS).forEach(([name, value]) => response.setHeader(name, value));
+
+  if (!url) {
+    sendText(response, 400, "Bad request");
+    return;
+  }
+
+  const path = url.pathname;
 
   if (!hasSafeTransport(request)) {
     sendText(response, 403, "Use HTTPS or localhost");
@@ -100,6 +106,13 @@ const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (r
     await route({ request, response, url, requestNumber });
   } catch (error) {
     console.error(error);
+
+    // A route that fails after its first write cannot get a new status, so close the connection.
+    if (response.headersSent) {
+      response.destroy();
+      return;
+    }
+
     sendText(response, 500, "Cannot collect the system data");
   }
 });

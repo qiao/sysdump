@@ -510,6 +510,15 @@ describe("with a password in the environment", () => {
     assert.equal(response.headers["set-cookie"], undefined);
   });
 
+  test("a request target that is not a correct URL gives status 400 and does not stop the server", async () => {
+    const answer = await sendText(server, `GET //[ HTTP/1.1\r\nHost: localhost:${server.port}\r\nConnection: close\r\n\r\n`);
+    const response = await send(server);
+
+    assert.ok(answer.startsWith("HTTP/1.1 400 "));
+    assert.equal(response.status, 401);
+    assert.equal(server.child.exitCode, null);
+  });
+
   test("a client that resets the connection after an upgrade request with no session does not stop the server", async () => {
     const socket = connect(server.port, "127.0.0.1");
     const headers = Object.entries(UPGRADE_HEADERS).map(([name, value]) => `${name}: ${value}\r\n`).join("");

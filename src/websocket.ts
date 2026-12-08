@@ -6,6 +6,7 @@ import type { Duplex } from "node:stream";
 
 import { MAX_WEBSOCKET_MESSAGES, MAX_WEBSOCKET_MS, MAX_WEBSOCKET_PAYLOAD_BYTES, WEBSOCKET_PATH } from "./config.ts";
 import { endProbe, takeProbeSlot } from "./probes.ts";
+import { readUrl } from "./respond.ts";
 
 /** The data of one WebSocket connection. */
 interface WebSocketConnection {
@@ -40,7 +41,7 @@ const FINAL_FRAME = 0x80;
  * createServer({ shouldUpgradeCallback: isWebSocketPath }, listener);
  */
 export function isWebSocketPath(request: IncomingMessage): boolean {
-  return new URL(request.url ?? "/", "http://localhost").pathname === WEBSOCKET_PATH;
+  return readUrl(request)?.pathname === WEBSOCKET_PATH;
 }
 
 /**
