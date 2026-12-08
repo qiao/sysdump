@@ -329,7 +329,7 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
 /* Each item has a fixed height, so that the list has the same height before and after the fonts load. */
 .vbg-custom-nav a {
   align-items: center;
-  block-size: 32px;
+  block-size: 30px;
   border-radius: var(--vbg-radius-small);
   color: var(--vbg-text-secondary);
   display: flex;
@@ -463,6 +463,7 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
   }
 
   .vbg-custom-nav a {
+    block-size: 32px;
     gap: var(--vbg-space-2);
     white-space: nowrap;
   }
@@ -765,16 +766,17 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
   margin-block-start: var(--vbg-space-2);
 }
 
-/* A probe value stays on one line, so a result that arrives later moves no content. The title holds the full text. */
-.vbg-custom-oneline {
+/* A probe value keeps the height of 2 lines, so a result that arrives later moves no content. The title holds the full text. */
+.vbg-custom-reserved {
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  block-size: 2lh;
+  display: -webkit-box;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-/* The copy controls of a row. On a wide screen they show above the end of the row for the pointer and the keyboard focus, so they use no column. */
+/* The copy controls of a row. On a wide screen they show at the end of the row for the pointer and the keyboard focus, so they use no column. */
 .vbg-custom-actions {
-  background: var(--vbg-surface-secondary);
   border: 0;
   display: flex;
   gap: var(--vbg-space-1);
@@ -831,9 +833,15 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
   }
 
   .vbg-custom-actions {
-    background: transparent;
     opacity: 1;
     position: static;
+  }
+
+  /* Each row shows its copy controls on a narrow screen, so the controls have no border and the secondary color. The data stays the first thing that the eye finds. */
+  .vbg-custom-copy {
+    border-color: transparent;
+    color: var(--vbg-text-secondary);
+    min-height: 32px;
   }
 }
 
@@ -1048,6 +1056,13 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
 .vbg-custom-top[data-visible="true"] {
   opacity: 1;
   pointer-events: auto;
+}
+
+@media (max-width: 999px) {
+  .vbg-custom-top {
+    min-height: 36px;
+    padding-inline: var(--vbg-space-3);
+  }
 }`;
 
 const NOSCRIPT_CSS = `/* With no script, show each long value in full and hide each control that needs the script. */
@@ -2689,14 +2704,14 @@ function parseEgress(result: TimedRequest): Egress | null {
  * @returns The line.
  *
  * @example
- * formatEgress({ ip: "203.0.113.7", dataCenter: "SFO", country: "US" }, result); // "203.0.113.7 (Cloudflare data center SFO, country US)"
+ * formatEgress({ ip: "203.0.113.7", dataCenter: "SFO", country: "US" }, result); // "203.0.113.7 (seen by Cloudflare SFO, US)"
  */
 function formatEgress(egress: Egress | null, result: TimedRequest): string {
   if (!egress) {
     return `No address: the request failed after ${formatCount(result.totalMs)} ms (${result.error ?? `status ${result.status}`})`;
   }
 
-  return `${egress.ip} (Cloudflare data center ${egress.dataCenter}, country ${egress.country})`;
+  return `${egress.ip} (seen by Cloudflare ${egress.dataCenter}, ${egress.country})`;
 }
 
 /** The result of the DNS lookup of the outbound network probe. */
@@ -3014,8 +3029,12 @@ function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
   const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
   const osVersion = findRow(snapshot.os, ["ProductVersion"]);
   const osLabel = [osName, osVersion].filter(Boolean).join(" ") || os.platform();
-  const memoryLimit = snapshot.memory.find((row) => row.label === "Memory limit");
-  const hasMemoryLimit = typeof memoryLimit?.raw === "number";
+  // The limit that Node.js reports and the limit of the cgroup can be different, so the summary shows the smallest limit.
+  const memoryLimits = [
+    { row: snapshot.memory.find((row) => row.label === "Memory limit"), href: "#memory-Memory-limit" },
+    { row: snapshot.container.find((row) => row.label === "Memory limit"), href: "#container-Memory-limit" },
+  ];
+  const memoryLimit = memoryLimits.filter((limit) => typeof limit.row?.raw === "number").sort((a, b) => Number(a.row?.raw) - Number(b.row?.raw))[0];
   const cpuQuota = snapshot.container.find((row) => row.label === "CPU quota");
   const startType = snapshot.instance.find((row) => row.label === "Start type");
   const requestCount = snapshot.instance.find((row) => row.label === "Request count");
@@ -3023,7 +3042,7 @@ function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
   return [
     { label: "Platform", value: platform.name ?? "Not detected", detail: platform.variable ? `${platform.variable} is set` : "No known platform variable is set", href: platform.variable ? `#env-${platform.variable}` : "#env" },
     { label: "Region", value: platform.region ?? "Not available", detail: platform.regionVariable ?? "No region variable is set", href: platform.regionVariable ? `#env-${platform.regionVariable}` : "#env" },
-    { label: "Memory", value: hasMemoryLimit ? (memoryLimit?.value ?? "") : formatBytes(snapshot.memoryTotal), detail: hasMemoryLimit ? "Limit of the container" : "Total of the host, no limit", href: hasMemoryLimit ? "#memory-Memory-limit" : "#memory-Total" },
+    { label: "Memory", value: memoryLimit?.row?.value ?? formatBytes(snapshot.memoryTotal), detail: memoryLimit ? `Container limit. Host: ${formatBytes(snapshot.memoryTotal)}` : "Total of the host, no limit", href: memoryLimit?.href ?? "#memory-Total" },
     { label: "CPUs", value: String(snapshot.cpu.count), detail: typeof cpuQuota?.raw === "number" ? `Quota of ${cpuQuota.raw.toFixed(2)} CPU` : snapshot.cpu.model, href: typeof cpuQuota?.raw === "number" ? "#container-CPU-quota" : "#cpu" },
     { label: "Instance", value: instance.id, detail: `${startType?.raw === "cold" ? "Cold start" : "Warm"}, request ${requestCount?.value ?? ""}`, href: "#instance-Instance-ID" },
     { label: "Uptime", value: formatDuration(process.uptime()), detail: `Started ${new Date(instance.startedAt).toISOString().slice(11, 19)} UTC`, href: "#instance-Uptime" },
@@ -3238,7 +3257,7 @@ ${body}
  */
 function renderValue(row: Row): string {
   if (row.probe) {
-    return `<div class="vbg-custom-oneline vbg-custom-empty" data-value>${escapeHtml(row.value)}</div>`;
+    return `<div class="vbg-custom-reserved vbg-custom-empty" data-value>${escapeHtml(row.value)}</div>`;
   }
 
   if (!row.value) {
