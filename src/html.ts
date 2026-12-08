@@ -48,13 +48,15 @@ interface LimitProbe {
 interface RenderSectionOptions {
   /** For each row, `true` if the row matches the filter. */
   matches: boolean[];
-  isOpen: boolean;
+  /** `true` if the URL names the section as collapsed. */
+  isCollapsed: boolean;
   hasQuery: boolean;
 }
 
 /** The options of `renderLimitProbes`. */
 interface RenderLimitProbesOptions {
-  isOpen: boolean;
+  /** `true` if the URL names the section as collapsed. */
+  isCollapsed: boolean;
   /** `true` if a filter is on. The section has no rows, so it does not show with a filter. */
   isHidden: boolean;
 }
@@ -215,8 +217,8 @@ ${probesNav}
 ${summary.join("\n")}
 </dl>
 </section>
-${filtered.map(({ section, matches }) => renderSection(section, { matches, isOpen: hasQuery || !view.collapsed.has(section.id), hasQuery })).join("\n")}
-${renderLimitProbes({ isOpen: !view.collapsed.has(PROBES_SECTION_ID), isHidden: hasQuery })}
+${filtered.map(({ section, matches }) => renderSection(section, { matches, isCollapsed: view.collapsed.has(section.id), hasQuery })).join("\n")}
+${renderLimitProbes({ isCollapsed: view.collapsed.has(PROBES_SECTION_ID), isHidden: hasQuery })}
 <p class="vbg-custom-no-match" data-no-match${hasQuery && matchCount === 0 ? "" : " hidden"}>No row matches the filter. Clear the filter to see all ${formatCount(rowCount)} rows.</p>
 </main>
 </div>
@@ -304,9 +306,13 @@ function renderSummaryItem(item: SummaryItem): string {
  * @returns The HTML of the section.
  *
  * @example
- * renderSection(section, { matches: section.rows.map(() => true), isOpen: true, hasQuery: false });
+ * renderSection(section, { matches: section.rows.map(() => true), isCollapsed: false, hasQuery: false });
  */
-function renderSection({ id, title, keyLabel, rows, mono, probe }: Section, { matches, isOpen, hasQuery }: RenderSectionOptions): string {
+function renderSection({ id, title, keyLabel, rows, mono, probe }: Section, { matches, isCollapsed, hasQuery }: RenderSectionOptions): string {
+  // A filter opens each section, so that each match shows. The browser script reads the collapsed state from the section,
+  // to keep the state in the URL and to close the section again after the filter.
+  const isOpen = hasQuery || !isCollapsed;
+  const collapsedState = isCollapsed ? ` data-was-open="false"` : "";
   const valueClass = mono ? "vbg-custom-value vbg-mono" : "vbg-custom-value";
   const keyClass = mono ? "vbg-custom-key vbg-mono" : "vbg-custom-key";
   const rowIds = toRowIds(id, rows);
@@ -333,7 +339,7 @@ function renderSection({ id, title, keyLabel, rows, mono, probe }: Section, { ma
 </div>`
     : "";
 
-  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section data-row-format="${id === "env" ? "env" : "text"}"${hasQuery && matchCount === 0 ? " hidden" : ""}>
+  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section data-row-format="${id === "env" ? "env" : "text"}"${collapsedState}${hasQuery && matchCount === 0 ? " hidden" : ""}>
 <details class="vbg-custom-details"${isOpen ? " open" : ""}>
 <summary>
 <h2 id="${id}-title" class="vbg-heading-24">${title}</h2>
@@ -398,13 +404,14 @@ function renderValue(row: Row): string {
  * @returns The HTML of the section.
  *
  * @example
- * renderLimitProbes({ isOpen: true, isHidden: false });
+ * renderLimitProbes({ isCollapsed: false, isHidden: false });
  */
-function renderLimitProbes({ isOpen, isHidden }: RenderLimitProbesOptions): string {
+function renderLimitProbes({ isCollapsed, isHidden }: RenderLimitProbesOptions): string {
+  const collapsedState = isCollapsed ? ` data-was-open="false"` : "";
   const id = PROBES_SECTION_ID;
 
-  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section${isHidden ? " hidden" : ""}>
-<details class="vbg-custom-details"${isOpen ? " open" : ""}>
+  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section${collapsedState}${isHidden ? " hidden" : ""}>
+<details class="vbg-custom-details"${isCollapsed ? "" : " open"}>
 <summary>
 <h2 id="${id}-title" class="vbg-heading-24">Limit probes</h2>
 <span class="vbg-custom-section-count">${LIMIT_PROBES.length} probes</span>

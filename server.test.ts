@@ -784,6 +784,14 @@ describe("the page", () => {
     assert.equal(isOpen("probes"), true);
   });
 
+  test("a page with a filter records the collapsed sections, so that the script closes them again after the filter", async () => {
+    const response = await send(server, { path: "/?q=sysdump_test_marker&collapsed=env", headers: { cookie } });
+    const wasOpen = (id: string) => !new RegExp(`<section id="${id}"[^>]*data-was-open="false"`).test(response.body);
+
+    assert.equal(wasOpen("env"), false);
+    assert.equal(wasOpen("headers"), true);
+  });
+
   test("the page states which view is on", async () => {
     const [full, redacted] = await Promise.all(["/", "/?redact=1"].map((path) => send(server, { path, headers: { cookie } })));
 
