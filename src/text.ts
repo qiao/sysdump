@@ -1,4 +1,4 @@
-// The text forms of numbers, errors, and HTML text that more than one file uses.
+// The text helpers that more than one file uses: the text forms of numbers and errors, HTML text, and the parse of `key: value` lines.
 
 const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -80,4 +80,25 @@ export function toErrorCode(error: unknown): string {
   }
 
   return "code" in error && typeof error.code === "string" ? error.code : error.name;
+}
+
+/**
+ * Reads the lines of a text that have a key, a separator, and a value, such as `/proc/self/status` or `/etc/os-release`.
+ *
+ * @param text The text, with one pair in each line.
+ * @param separator The text between the key and the value.
+ * @returns One `[key, value]` pair for each line that has the separator, in the order of the lines. Each value has no space at its ends.
+ *
+ * @example
+ * parseFields("Name:\tnode\nSeccomp:\t2", ":"); // [["Name", "node"], ["Seccomp", "2"]]
+ */
+export function parseFields(text: string, separator: string): [string, string][] {
+  return text
+    .split("\n")
+    .filter((line) => line.includes(separator))
+    .map((line) => {
+      const index = line.indexOf(separator);
+
+      return [line.slice(0, index), line.slice(index + separator.length).trim()];
+    });
 }

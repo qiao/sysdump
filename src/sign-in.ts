@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { parseArgs } from "node:util";
 
 import { ALLOWS_HTTP, ATTEMPT_WINDOW_MS, MAX_ATTEMPTS, MAX_SIGN_IN_BODY_BYTES, MIN_PASSWORD_LENGTH, PASSWORD_ENV, REDACTED, SESSION_SECONDS, SIGN_IN_PATH } from "./config.ts";
-import { escapeHtml } from "./format.ts";
+import { escapeHtml } from "./text.ts";
 import { takeSlot, type WindowCounter } from "./rate-limit.ts";
 import { sendText } from "./respond.ts";
 
