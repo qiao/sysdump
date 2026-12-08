@@ -1,8 +1,8 @@
 # sysdump
 
-A minimal probe for cloud runtimes. Deploy it to a platform, open the page, and see what your code really gets: request headers, environment variables, OS, CPU, memory, disk, network, and process data.
+A minimal probe for cloud runtimes. Deploy it to a platform, open the page, and see what your code really gets: request headers, environment variables, instance, CPU, memory, filesystem, container limits, security context, network, clock, and runtime data. On-demand probes test the outbound network and the limits of the platform.
 
-Values are not redacted, so the page is always behind a password.
+The default view shows all values, so the page is always behind a password. A [redacted view](#share-a-snapshot) hides secret values.
 
 It is one file, `server.ts`, with no runtime dependencies. Node.js 24 runs the TypeScript source directly.
 
@@ -42,6 +42,105 @@ No password is set, so sysdump made this password:
 Each start and each instance makes a different password. Set SYSDUMP_PASSWORD on a platform that keeps logs or runs more than one instance.
 ```
 
+## Routes
+
+Each route needs a session. Each response has `Cache-Control: no-store`.
+
+| Route | Result |
+|---|---|
+| `/` | The page. With `Accept: application/json`, the JSON output |
+| `/json` | The snapshot as JSON |
+| `/markdown` | The redacted snapshot as Markdown tables |
+| `/?redact=1`, `/json?redact=1` | The redacted view of the page and of the JSON output |
+| `/?q=<text>` | The page with only the rows that have the text |
+| `/?collapsed=<section>,<section>` | The page with these sections closed |
+| `/network`, `/clock` | The [outbound probes](#outbound-probes) |
+| `/sleep`, `/stream`, `/size`, `/ws` | The [limit probes](#limit-probes) |
+
+## Use the page
+
+- The summary at the top shows the platform, the region, the usable memory, the CPUs, the instance, the uptime, the Node.js version, and the OS. Each fact links to its row
+- The navigation lists each section with its row count and marks the section in view. It is a sidebar on a wide screen and a row below the top bar on a narrow screen
+- The filter shows only the rows that have the typed text, in each section, with a count of the matches
+- Each section heading opens and closes its section. The key of each row is a link to the row, such as `#env-PATH`
+- The URL keeps the filter, the closed sections, and the view, so a copy of the URL gives the same page
+- With no JavaScript, the navigation links, the filter (press Enter), and the sections work. The probe controls then open the JSON result
+
+| Key | Action |
+|---|---|
+| `/` | Go to the filter. `Esc` clears it |
+| `Cmd+K` or `Ctrl+K` | Open the jump dialog, which finds a section or a row by name or value |
+| `j`, `k` | Go to the next or the previous section |
+| `c`, `r` | Copy the value or the row that has the keyboard focus |
+| `t` | Go back to the top |
+
+## JSON output
+
+`/json` gives the same data as the page with stable keys and machine values (bytes, seconds, numbers, `null` for a value that the host does not have).
+
+```sh
+curl -s -c cookie.txt -d "password=$SYSDUMP_PASSWORD" https://<host>/login -o /dev/null
+curl -s -b cookie.txt https://<host>/json | jq .summary
+```
+
+```ts
+interface JsonSnapshot {
+  /** Changes when a key gets a new name or a new meaning. */
+  schemaVersion: 1;
+  collectedAt: string;
+  /** `true` for `/json?redact=1`. */
+  redacted: boolean;
+  /** platform, region, usableMemory (bytes), usableCpus, instanceId, uptime (seconds), node, os. */
+  summary: Record<string, JsonValue>;
+  /** The routes of the on-demand probes: `{ outbound: "/network", clock: "/clock" }`. */
+  probes: Record<string, string>;
+  /** One object for each section of the page, such as `sections.memory.total`. */
+  sections: Record<string, Record<string, JsonValue>>;
+}
+```
+
+To compare 2 runtimes, save the output of each and compare the files. Values such as the uptime and the free memory change with each request.
+
+```sh
+diff <(jq -S .sections a.json) <(jq -S .sections b.json)
+```
+
+## Outbound probes
+
+The page sends no request to a different host until you run a probe. Each outbound request stops after 3 seconds.
+
+| Route | Requests from the host | Result |
+|---|---|---|
+| `/network` | HTTPS to `1.1.1.1` and `[2606:4700:4700::1111]` (`/cdn-cgi/trace`), HTTPS to `www.google.com/generate_204`, 1 DNS lookup of `www.google.com` | Egress IPv4 and IPv6 address, IPv4 and IPv6 reach, DNS, connect, TLS, and first-byte time |
+| `/clock` | HTTPS to `www.google.com/generate_204` | Clock skew against the `Date` header, with an accuracy of approximately 0.5 seconds |
+
+## Limit probes
+
+Each probe tests one limit of the platform with a real request to this server.
+
+| Route | Test | Cap |
+|---|---|---|
+| `/sleep?ms=<n>` | The server waits, then answers. Shows the maximum request duration | 900,000 ms |
+| `/stream?ms=<n>&interval=<n>` | The server sends one line at each interval. Shows if the platform streams or buffers | 900,000 ms, interval 100 ms to 60,000 ms |
+| `/size?bytes=<n>` | The server sends a body of this size. Shows the maximum response size | 67,108,864 bytes (64 MiB) |
+| `/ws` | WebSocket upgrade. The server sends each text message back | 125 bytes for each message, 100 messages, 30 seconds |
+
+A value above the cap gets status 400. One instance accepts 30 probes in each minute (outbound and limit probes together) and runs 4 probes at the same time, then answers with status 429 and a `Retry-After` header. `/ws` accepts only a page of the same origin.
+
+## Share a snapshot
+
+The default view shows all values, because that is the purpose of the tool. The page states which view is on.
+
+- **Show the redacted view** (`/?redact=1`) shows `[redacted]` in place of secret values
+- **Copy as Markdown (redacted)** copies the redacted snapshot as Markdown tables (`/markdown`)
+
+The redacted view hides a value in 2 cases:
+
+1. The name of the environment variable or the header has a secret word, such as `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `AUTH`, `COOKIE`, or `SESSION`.
+2. The value has the shape of a secret in any section: a private key, a JSON Web Token, a `Bearer` or `Basic` credential, a password in a URL, or a long random text.
+
+IP addresses, hostnames, and paths still show. Read the text before you share it.
+
 ## How the protection works
 
 - Each route and each method needs a session. A client with no session gets status 401 and the sign-in page
@@ -57,3 +156,14 @@ Each start and each instance makes a different password. Set SYSDUMP_PASSWORD on
 - A health check with no session gets status 401
 - Where the platform has its own access control, such as Vercel Deployment Protection, turn it on also
 - Remove the deployment when the work is done
+- The probe limit is in the memory of one process, the same as the attempt limit
+- On macOS and on a platform that hides a Linux system file, the value shows "Not available" with the reason, and the JSON output has `null`
+
+## Develop
+
+```sh
+pnpm install
+pnpm test
+```
+
+`SYSDUMP_FS_ROOT` sets a directory that the server reads the Linux system files from, such as `<root>/proc/self/status`. The tests use it to run the Linux parsers on example files. Do not set it in a deployment.
