@@ -748,7 +748,8 @@ describe("the system sections on a Linux container", () => {
     assert.equal(container.cgroupVersion, 2);
     assert.equal(container.cgroupPath, "/app");
     assert.equal(container.cpuQuota, 0.5);
-    assert.equal(container.memoryLimit, 268435456);
+    assert.equal(container.cgroupMemoryLimit, 268435456);
+    assert.equal(sections.memory!.memoryLimit, 268435456);
     assert.equal(container.memoryInUse, 1048576);
     assert.equal(container.swapLimit, null);
     assert.equal(container.processLimit, 1024);
@@ -808,7 +809,7 @@ describe("the system sections on a host with no Linux system files", () => {
   test("each value with no source is null in the JSON output", async () => {
     const { container, security, filesystem } = await readSections(server, cookie);
 
-    ["cgroupVersion", "cpuQuota", "memoryLimit", "hypervisorHint", "pid1"].forEach((key) => assert.equal(container![key], null));
+    ["cgroupVersion", "cpuQuota", "cgroupMemoryLimit", "hypervisorHint", "pid1"].forEach((key) => assert.equal(container![key], null));
     ["seccompMode", "effectiveCapabilities"].forEach((key) => assert.equal(security![key], null));
     assert.equal(filesystem!.rootMount, null);
     assert.equal(typeof security!.userId, "number");

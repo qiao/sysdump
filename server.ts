@@ -143,6 +143,9 @@ const LONG_VALUE_CHARACTERS = 320;
 const NOT_RUN_TEXT = "Not run";
 
 const PROBES_SECTION_ID = "probes";
+
+// The label of the memory limit in the Container section. It names its source, because the Memory section has the "Memory limit" row.
+const CGROUP_MEMORY_LIMIT_LABEL = "cgroup memory limit";
 const LIMIT_PROBE_COUNT = 4;
 
 const STYLE_PATH = "/style.css";
@@ -443,9 +446,11 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
     padding-inline-end: 6.5rem;
   }
 
+  /* The row fades at its end, which shows that more sections follow. */
   .vbg-custom-nav {
     background: var(--vbg-surface-primary);
     block-size: var(--sysdump-nav-height);
+    mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
     border-block-end: 1px solid var(--vbg-border-subtle);
     inset-block-start: var(--sysdump-bar-height);
     margin-inline: calc(-1 * var(--sysdump-gutter));
@@ -533,6 +538,7 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
 }
 
 .vbg-custom-summary-item {
+  align-content: start;
   display: grid;
   gap: var(--vbg-space-1);
   min-inline-size: 0;
@@ -691,6 +697,10 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
   .vbg-custom-row > .vbg-custom-value {
     padding-inline-end: 11.5rem;
   }
+
+  .vbg-custom-row > .vbg-custom-actions {
+    padding: 0;
+  }
 }
 
 /* Values carry the data, so they get the primary color. Keys get the secondary color. */
@@ -809,6 +819,7 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
   }
 
   .vbg-custom-row {
+    align-items: center;
     border-block-end: 1px solid var(--vbg-border-subtle);
     column-gap: var(--vbg-space-2);
     display: grid;
@@ -837,11 +848,10 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
     position: static;
   }
 
-  /* Each row shows its copy controls on a narrow screen, so the controls have no border and the secondary color. The data stays the first thing that the eye finds. */
+  /* Each row shows its copy controls on a narrow screen, so the controls are small and have the secondary color. The data stays the first thing that the eye finds. */
   .vbg-custom-copy {
-    border-color: transparent;
     color: var(--vbg-text-secondary);
-    min-height: 32px;
+    min-height: 28px;
   }
 }
 
@@ -1044,6 +1054,7 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
 
 /* The control that goes back to the top shows after the reader scrolls down. It is fixed, so it moves no content. */
 .vbg-custom-top {
+  gap: var(--vbg-space-2);
   inset-block-end: var(--vbg-space-6);
   inset-inline-end: max(var(--vbg-space-4), calc(var(--sysdump-gutter) - var(--vbg-space-16)));
   opacity: 0;
@@ -1059,9 +1070,15 @@ const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offse
 }
 
 @media (max-width: 999px) {
+  /* On a narrow screen the control shows only the arrow, so that it covers less of the content. */
   .vbg-custom-top {
-    min-height: 36px;
-    padding-inline: var(--vbg-space-3);
+    inline-size: 40px;
+    min-height: 40px;
+    padding: 0;
+  }
+
+  .vbg-custom-top-text {
+    display: none;
   }
 }`;
 
@@ -1890,7 +1907,7 @@ function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot, { isRedac
     return [section.id, Object.fromEntries(values)];
   });
 
-  const summary = Object.fromEntries(buildSummary(snapshot).map((item): [string, JsonValue] => [item.key, item.raw]));
+  const summary = Object.assign({}, ...buildSummary(snapshot).map((item) => item.facts));
   const probes = { outbound: "/network", clock: "/clock" };
 
   return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, redacted: isRedacted, summary, probes, sections: Object.fromEntries(entries) };
@@ -2946,10 +2963,10 @@ interface SummaryItem {
   label: string;
   value: string;
   detail: string;
-  /** The key in the summary of the JSON output. */
-  key: string;
-  /** The machine value for the JSON output. */
-  raw: JsonValue;
+  /** The machine values for the summary of the JSON output. */
+  facts: Record<string, JsonValue>;
+  /** The name of the probe result that fills the item. The item has no data until the reader runs the probe. */
+  probe?: string;
   /** The ID of the row that holds the full value. */
   href: string;
 }
@@ -3028,37 +3045,35 @@ function detectPlatform(): { name?: string; variable?: string; region?: string; 
 
 /**
  * Builds the summary: the 8 facts that a reader looks for first. Each fact links to the row with the full value.
+ * The egress address has no value until the reader runs the outbound probe, because the page sends no request to a different host by itself.
  *
  * @param snapshot The system data for this request.
  * @returns The items of the summary.
  *
  * @example
- * buildSummary(snapshot)[3]; // { label: "Memory", key: "usableMemory", raw: 536870912, value: "512.00 MiB", detail: "Container limit. Host: 2.00 GiB", href: "#container-Memory-limit" }
+ * buildSummary(snapshot)[2]; // { label: "Memory", facts: { usableMemory: 536870912 }, value: "512.00 MiB", detail: "Memory limit. Host: 2.00 GiB", href: "#memory-Memory-limit" }
  */
 function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
   const platform = detectPlatform();
   const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
   const osVersion = findRow(snapshot.os, ["ProductVersion"]);
   const osLabel = [osName, osVersion].filter(Boolean).join(" ") || os.platform();
-  // The limit that Node.js reports and the limit of the cgroup can be different, so the summary shows the smallest limit.
-  const memoryLimits = [
-    { row: snapshot.memory.find((row) => row.label === "Memory limit"), href: "#memory-Memory-limit" },
-    { row: snapshot.container.find((row) => row.label === "Memory limit"), href: "#container-Memory-limit" },
-  ];
-  const memoryLimit = memoryLimits.filter((limit) => typeof limit.row?.raw === "number").sort((a, b) => Number(a.row?.raw) - Number(b.row?.raw))[0];
-  const cpuQuota = snapshot.container.find((row) => row.label === "CPU quota");
+  const memoryLimitRow = snapshot.memory.find((row) => row.label === "Memory limit");
+  const memoryLimit = typeof memoryLimitRow?.raw === "number" ? memoryLimitRow.raw : undefined;
+  const cpuQuotaRow = snapshot.container.find((row) => row.label === "CPU quota");
+  const cpuQuota = typeof cpuQuotaRow?.raw === "number" ? cpuQuotaRow.raw : undefined;
   const startType = snapshot.instance.find((row) => row.label === "Start type");
   const requestCount = snapshot.instance.find((row) => row.label === "Request count");
 
   return [
-    { label: "Platform", key: "platform", raw: platform.name ?? null, value: platform.name ?? "Not detected", detail: platform.variable ? `${platform.variable} is set` : "No known platform variable is set", href: platform.variable ? `#env-${platform.variable}` : "#env" },
-    { label: "Region", key: "region", raw: platform.region ?? null, value: platform.region ?? "Not available", detail: platform.regionVariable ?? "No region variable is set", href: platform.regionVariable ? `#env-${platform.regionVariable}` : "#env" },
-    { label: "Memory", key: "usableMemory", raw: typeof memoryLimit?.row?.raw === "number" ? memoryLimit.row.raw : snapshot.memoryTotal, value: memoryLimit?.row?.value ?? formatBytes(snapshot.memoryTotal), detail: memoryLimit ? `Container limit. Host: ${formatBytes(snapshot.memoryTotal)}` : "Total of the host, no limit", href: memoryLimit?.href ?? "#memory-Total" },
-    { label: "CPUs", key: "usableCpus", raw: typeof cpuQuota?.raw === "number" ? cpuQuota.raw : snapshot.cpu.count, value: String(snapshot.cpu.count), detail: typeof cpuQuota?.raw === "number" ? `Quota of ${cpuQuota.raw.toFixed(2)} CPU` : snapshot.cpu.model, href: typeof cpuQuota?.raw === "number" ? "#container-CPU-quota" : "#cpu" },
-    { label: "Instance", key: "instanceId", raw: instance.id, value: instance.id, detail: `${startType?.raw === "cold" ? "Cold start" : "Warm"}, request ${requestCount?.value ?? ""}`, href: "#instance-Instance-ID" },
-    { label: "Uptime", key: "uptime", raw: process.uptime(), value: formatDuration(process.uptime()), detail: `Started ${new Date(instance.startedAt).toISOString().slice(11, 19)} UTC`, href: "#instance-Uptime" },
-    { label: "Node.js", key: "node", raw: process.versions.node, value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, href: "#runtime-Node.js-version" },
-    { label: "OS", key: "os", raw: osLabel, value: osLabel, detail: `${os.type()} ${os.release()}`, href: "#os" },
+    { label: "Platform", facts: { platform: platform.name ?? null }, value: platform.name ?? "Not detected", detail: platform.variable ? `From the variable ${platform.variable}` : "No known platform variable is set", href: platform.variable ? `#env-${platform.variable}` : "#env" },
+    { label: "Region", facts: { region: platform.region ?? null }, value: platform.region ?? "Not available", detail: platform.regionVariable ? `From the variable ${platform.regionVariable}` : "No region variable is set", href: platform.regionVariable ? `#env-${platform.regionVariable}` : "#env" },
+    { label: "Memory", facts: { usableMemory: memoryLimit ?? snapshot.memoryTotal }, value: formatBytes(memoryLimit ?? snapshot.memoryTotal), detail: memoryLimit === undefined ? "Total of the host, no limit" : `Memory limit. Host: ${formatBytes(snapshot.memoryTotal)}`, href: memoryLimit === undefined ? "#memory-Total" : "#memory-Memory-limit" },
+    { label: "CPUs", facts: { usableCpus: cpuQuota ?? snapshot.cpu.count }, value: cpuQuota === undefined ? String(snapshot.cpu.count) : cpuQuota.toFixed(2), detail: cpuQuota === undefined ? snapshot.cpu.model : `CPU quota. Host: ${snapshot.cpu.count} CPUs`, href: cpuQuota === undefined ? "#cpu" : "#container-CPU-quota" },
+    { label: "Instance", facts: { instanceId: instance.id, uptime: process.uptime() }, value: instance.id, detail: `Up ${formatDuration(process.uptime())}. ${startType?.raw === "cold" ? "Cold start" : "Warm start"}, request ${requestCount?.value ?? ""}`, href: "#instance-Instance-ID" },
+    { label: "Egress IP", facts: {}, value: NOT_RUN_TEXT, detail: "Run the outbound probe", href: "#outbound", probe: "egress" },
+    { label: "Node.js", facts: { node: process.versions.node }, value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, href: "#runtime-Node.js-version" },
+    { label: "OS", facts: { os: osLabel }, value: osLabel, detail: `${os.type()} ${os.release()}`, href: "#os" },
   ];
 }
 
@@ -3085,13 +3100,14 @@ function renderPage(sections: Section[], snapshot: SystemSnapshot, view: PageVie
 
     return `<li><a href="#${section.id}" data-nav="${section.id}" data-empty="${count === 0}"><span>${section.title}</span><span class="vbg-custom-nav-count" data-nav-count>${count}</span></a></li>`;
   });
-  const probesNav = `<li><a href="#${PROBES_SECTION_ID}" data-nav="${PROBES_SECTION_ID}"><span>Limit probes</span><span class="vbg-custom-nav-count">${LIMIT_PROBE_COUNT}</span></a></li>`;
+  // The probes are not rows, so the filter shows no probe.
+  const probesNav = `<li><a href="#${PROBES_SECTION_ID}" data-nav="${PROBES_SECTION_ID}" data-empty="${Boolean(query)}"><span>Limit probes</span><span class="vbg-custom-nav-count" data-nav-count data-total="${LIMIT_PROBE_COUNT}">${query ? 0 : LIMIT_PROBE_COUNT}</span></a></li>`;
 
   const summary = buildSummary(snapshot).map(
     (item) => `<div class="vbg-custom-summary-item">
 <dt>${escapeHtml(item.label)}</dt>
-<dd class="vbg-custom-summary-value vbg-custom-fit" title="${escapeHtml(item.value)}"><a href="${escapeHtml(item.href)}">${escapeHtml(item.value)}</a></dd>
-<dd class="vbg-custom-summary-detail vbg-custom-fit" title="${escapeHtml(item.detail)}">${escapeHtml(item.detail)}</dd>
+<dd class="vbg-custom-summary-value vbg-custom-fit" title="${escapeHtml(item.value)}"${item.probe ? ` data-probe-summary="${item.probe}"` : ""}><a href="${escapeHtml(item.href)}">${escapeHtml(item.value)}</a></dd>
+<dd class="vbg-custom-summary-detail${item.probe ? " vbg-custom-fit" : ""}">${escapeHtml(item.detail)}</dd>
 </div>`,
   );
 
@@ -3141,16 +3157,16 @@ ${probesNav}
 <p>Keyboard</p>
 <dl>
 <dt><kbd>/</kbd></dt><dd>Filter rows</dd>
-<dt><kbd>⌘K</kbd></dt><dd>Jump to a section or a row</dd>
-<dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next and previous section</dd>
-<dt><kbd>c</kbd> <kbd>r</kbd></dt><dd>Copy the value or the row in focus</dd>
+<dt><kbd>⌘K</kbd></dt><dd>Jump to a row</dd>
+<dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next, previous section</dd>
+<dt><kbd>c</kbd> <kbd>r</kbd></dt><dd>Copy value, copy row</dd>
 <dt><kbd>t</kbd></dt><dd>Back to top</dd>
 </dl>
 </div>
 </nav>
 <main id="main" class="vbg-custom-main">
 <section class="vbg-custom-opening" aria-labelledby="title">
-<div class="vbg-custom-opening-head">
+<div class="vbg-custom-opening-head" data-hide-in-filter${query ? " hidden" : ""}>
 <h1 id="title" class="vbg-title">System dump</h1>
 <p class="vbg-meta">Collected at <time datetime="${snapshot.collectedAt}">${snapshot.collectedAt}</time> from instance <span class="vbg-mono">${instance.id}</span>. Load the page again for a new snapshot.</p>
 </div>
@@ -3163,7 +3179,7 @@ ${probesNav}
 <button type="button" data-action="toggle-all" data-needs-script>Collapse all</button>
 </div>
 </div>
-<dl class="vbg-custom-summary" aria-label="Summary">
+<dl class="vbg-custom-summary" aria-label="Summary" data-hide-in-filter${query ? " hidden" : ""}>
 ${summary.join("\n")}
 </dl>
 </section>
@@ -3180,7 +3196,7 @@ ${renderLimitProbes({ isOpen: !view.collapsed.has(PROBES_SECTION_ID), isHidden: 
 <ul id="palette-list" class="vbg-custom-palette-list" role="listbox" aria-label="Results" data-palette-list></ul>
 <p class="vbg-custom-palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> Move</span><span><kbd>Enter</kbd> Go to the row</span><span><kbd>Esc</kbd> Close</span></p>
 </dialog>
-<button type="button" class="vbg-custom-top" data-action="top" data-top data-needs-script aria-keyshortcuts="t">Back to top</button>
+<button type="button" class="vbg-custom-top" data-action="top" data-top data-needs-script aria-label="Back to top" aria-keyshortcuts="t"><span aria-hidden="true">↑</span><span class="vbg-custom-top-text">Back to top</span></button>
 <p class="vbg-custom-toast" role="status" aria-live="polite" data-toast></p>
 </body>
 </html>
@@ -3323,7 +3339,7 @@ function renderLimitProbes({ isOpen, isHidden }: RenderLimitProbesOptions): stri
 <form class="vbg-custom-probe" method="get" action="/sleep" data-probe-form="sleep">
 <div class="vbg-custom-probe-text">
 <h3 class="vbg-heading-16">Maximum request duration</h3>
-<p class="vbg-helper">The server waits, then answers. If the platform stops the request first, the result shows after how long. Maximum ${formatCount(MAX_SLEEP_MS)} ms.</p>
+<p class="vbg-helper">The server waits, then answers. If the platform stops the request first, the result shows after how long. Maximum ${formatCount(MAX_SLEEP_MS)} ms (${MAX_SLEEP_MS / 60_000} minutes).</p>
 </div>
 <div class="vbg-custom-probe-controls">
 <div class="vbg-field"><label class="vbg-label" for="probe-sleep-ms">Wait</label><div class="vbg-unit-field"><input id="probe-sleep-ms" name="ms" type="number" inputmode="numeric" required min="0" max="${MAX_SLEEP_MS}" step="1" value="10000"><span class="vbg-unit-suffix">ms</span></div></div>
@@ -3334,7 +3350,7 @@ ${status}
 <form class="vbg-custom-probe" method="get" action="/stream" data-probe-form="stream">
 <div class="vbg-custom-probe-text">
 <h3 class="vbg-heading-16">Streaming</h3>
-<p class="vbg-helper">The server sends one chunk every 500 ms. The result shows if the chunks arrive one at a time or all at the end. Maximum ${formatCount(MAX_STREAM_MS)} ms.</p>
+<p class="vbg-helper">The server sends one chunk every 500 ms. The result shows if the chunks arrive one at a time or all at the end. Maximum ${formatCount(MAX_STREAM_MS)} ms (${MAX_STREAM_MS / 60_000} minutes).</p>
 </div>
 <div class="vbg-custom-probe-controls">
 <input type="hidden" name="interval" value="500">
@@ -3617,9 +3633,12 @@ function clientFilter(): void {
 
       const navCount = navLink?.querySelector("[data-nav-count]");
 
-      if (navLink && navCount) {
-        navCount.textContent = String(matches);
-        navLink.dataset.empty = String(matches === 0);
+      if (navLink && navCount instanceof HTMLElement) {
+        // A section with no rows, such as the limit probes, shows its own count when no filter is on.
+        const shown = query || rows.length > 0 ? matches : Number(navCount.dataset.total ?? 0);
+
+        navCount.textContent = String(shown);
+        navLink.dataset.empty = String(shown === 0);
       }
     });
 
@@ -3633,6 +3652,9 @@ function clientFilter(): void {
     if (noMatch) {
       noMatch.hidden = !query || matchCount > 0;
     }
+
+    // The title and the summary do not show during a filter, so that the matches start near the top of the page.
+    document.querySelectorAll<HTMLElement>("[data-hide-in-filter]").forEach((part) => (part.hidden = Boolean(query)));
 
     clientSyncUrl();
     window.dispatchEvent(new Event("scroll"));
@@ -4297,7 +4319,23 @@ function clientProbes(): void {
             value.classList.remove("vbg-custom-empty");
           }
         });
-        setStatus(status, "pass", `Done at ${new Date().toLocaleTimeString()}. The rows below show the result. Run the probe again for a new result.`);
+        const time = `${new Date().toISOString().slice(11, 19)} UTC`;
+        const address = body.egress?.ipv4?.ip ?? body.egress?.ipv6?.ip;
+        const summaryLink = document.querySelector<HTMLElement>('[data-probe-summary="egress"] a');
+
+        // The summary keeps one line for the egress address, so the address moves no content.
+        if (summaryLink && body.egress) {
+          summaryLink.textContent = address ?? "No address";
+          summaryLink.parentElement?.setAttribute("title", address ?? "The outbound probe got no address");
+
+          const detail = summaryLink.parentElement?.nextElementSibling;
+
+          if (detail) {
+            detail.textContent = `Outbound probe at ${time}`;
+          }
+        }
+
+        setStatus(status, "pass", `Done at ${time}. The rows below show the result. Run the probe again for a new result.`);
       } catch {
         setStatus(status, "fail", "Fail: the server did not answer.");
       } finally {
@@ -4449,6 +4487,7 @@ interface SystemSnapshot {
 async function collectSystemSnapshot(requestNumber: number): Promise<SystemSnapshot> {
   const cpus = os.cpus();
   const [osRows, filesystem, container, security, runtime, binaries] = await Promise.all([getOs(), getFilesystem(), getContainer(), getSecurity(), getRuntime(), getBinaries()]);
+  const cgroupLimit = container.find((row) => row.label === CGROUP_MEMORY_LIMIT_LABEL)?.raw;
 
   return {
     collectedAt: new Date().toISOString(),
@@ -4464,7 +4503,7 @@ async function collectSystemSnapshot(requestNumber: number): Promise<SystemSnaps
         value: `${cpu.model} at ${cpu.speed} MHz`,
       })),
     },
-    memory: getMemory(),
+    memory: getMemory({ cgroupLimit: typeof cgroupLimit === "number" ? cgroupLimit : undefined }),
     memoryTotal: os.totalmem(),
     filesystem,
     container,
@@ -4716,20 +4755,37 @@ function getUname(): Row[] {
   ];
 }
 
-function getMemory(): Row[] {
+/** The options of `getMemory`. */
+interface GetMemoryOptions {
+  /** The memory limit of the cgroup in bytes, if the cgroup has a limit. */
+  cgroupLimit?: number;
+}
+
+/**
+ * Collects the memory of the host and of the process. The "Memory limit" row is the smallest limit that applies to the process,
+ * so that the page gives one answer to the question "how much memory can the process use".
+ *
+ * @param options The memory limit of the cgroup.
+ * @returns The rows of the Memory section.
+ *
+ * @example
+ * getMemory({ cgroupLimit: 536870912 }); // The "Memory limit" row has the raw value 536870912.
+ */
+function getMemory({ cgroupLimit }: GetMemoryOptions): Row[] {
   const total = os.totalmem();
   const free = os.freemem();
   const usage = process.memoryUsage();
   const used = total - free;
-  const limit = process.constrainedMemory();
 
-  // Without a cgroup limit, constrainedMemory() returns 0 or a value near 2^64, so only a value below the host total is a real limit.
-  const hasLimit = limit > 0 && limit < total;
+  // Without a limit, constrainedMemory() returns 0 or a value near 2^64, so only a value below the host total is a real limit.
+  const limits = [process.constrainedMemory(), cgroupLimit].filter((value): value is number => value !== undefined && value > 0 && value < total);
+  const hasLimit = limits.length > 0;
+  const limit = Math.min(...limits);
 
   return [
     bytesRow("Total", total),
     bytesRow("Free", free),
-    { label: "Used", value: `${formatBytes(used)} (${((used / total) * 100).toFixed(1)}%)`, raw: used, hint: `${formatCount(used)} bytes` },
+    { label: "Used", value: `${formatBytes(used)} (${((used / total) * 100).toFixed(1)}%, total minus free)`, raw: used, hint: `${formatCount(used)} bytes. The OS can release its file cache, so "Available memory" shows what the process can get` },
     hasLimit ? bytesRow("Memory limit", limit) : { label: "Memory limit", value: "No limit: the process can use the total of the host", raw: null },
     bytesRow("Available memory", process.availableMemory()),
     bytesRow("Process RSS", usage.rss),
@@ -4931,7 +4987,7 @@ async function getCgroupRows(): Promise<Row[]> {
   if (membership === null) {
     const reason = "/proc/self/cgroup exists only on Linux";
 
-    return ["cgroup version", "cgroup path", "CPU quota", "Memory limit", "Memory in use", "Swap limit", "Process limit"].map((label) => absentRow(label, reason));
+    return ["cgroup version", "cgroup path", "CPU quota", CGROUP_MEMORY_LIMIT_LABEL, "Memory in use", "Swap limit", "Process limit"].map((label) => absentRow(label, reason));
   }
 
   // cgroup v2 has one line that starts with "0::". cgroup v1 has one line for each controller.
@@ -4952,7 +5008,7 @@ async function getCgroupRows(): Promise<Row[]> {
     { label: "cgroup version", value: isV2 ? "2" : "1", raw: isV2 ? 2 : 1 },
     { label: "cgroup path", value: isV2 ? (unifiedPath ?? "") : membership.replaceAll("\n", "; ") },
     isV2 ? cpuQuotaRow(cpu?.content.split(" ")) : cpuQuotaRow(await readV1CpuQuota()),
-    cgroupBytesRow("Memory limit", memory?.content),
+    cgroupBytesRow(CGROUP_MEMORY_LIMIT_LABEL, memory?.content),
     cgroupBytesRow("Memory in use", usage?.content),
     cgroupBytesRow("Swap limit", swap?.content),
     cgroupCountRow("Process limit", pids?.content),

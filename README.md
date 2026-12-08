@@ -59,7 +59,7 @@ Each route needs a session. Each response has `Cache-Control: no-store`.
 
 ## Use the page
 
-- The summary at the top shows the platform, the region, the usable memory, the CPUs, the instance, the uptime, the Node.js version, and the OS. Each fact links to its row
+- The summary at the top shows the platform, the region, the usable memory, the usable CPUs, the instance, the egress IP (after you run the outbound probe), the Node.js version, and the OS. Each fact links to its row
 - The navigation lists each section with its row count and marks the section in view. It is a sidebar on a wide screen and a row below the top bar on a narrow screen
 - The filter shows only the rows that have the typed text, in each section, with a count of the matches
 - Each section heading opens and closes its section. The key of each row is a link to the row, such as `#env-PATH`
