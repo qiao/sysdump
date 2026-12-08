@@ -2,10 +2,11 @@
 //
 // The functions in this file run in the browser, not in the server. The server sends the source text of each exported function
 // as /app.js, so each function uses only browser APIs and the other functions of this file. TypeScript examines them with the server code.
+// The page works with no script. The script adds the filter while typing, the mark of the section in view, the jump dialog,
+// the copy controls, and the probe results in the page.
 
 /**
- * Starts each part of the browser script. The page works with no script: the script adds the filter while typing,
- * the mark of the section in view, the jump dialog, the copy controls, and the probe results in the page.
+ * Starts each part of the browser script.
  *
  * @returns Nothing.
  *
@@ -22,7 +23,8 @@ export function clientStart(): void {
   clientPalette();
   clientCopyControls();
   clientLongValues();
-  clientProbes();
+  clientProbePanels();
+  clientLimitProbes();
   clientKeyboard();
 }
 
@@ -80,20 +82,63 @@ export async function clientCopy(text: string, message: string): Promise<void> {
 }
 
 /**
+ * Formats a number with a comma between each group of 3 digits.
+ *
+ * @param value The number.
+ * @returns The formatted number.
+ *
+ * @example
+ * clientCount(5000000); // "5,000,000"
+ */
+export function clientCount(value: number): string {
+  return value.toLocaleString("en-US");
+}
+
+/**
  * Reads the key and the value of a row from the page.
  *
  * @param row The table row.
- * @returns The key, and the full value also when the page shows only its first lines. An empty value gives an empty text.
+ * @returns The key, the value, and the text that the page shows for the value. The value is the full value also when the page shows only its first lines.
+ * An empty value gives an empty `value`, and the text that the page shows in its place as `text`.
  *
  * @example
- * const { key, value } = clientReadRow(row); // { key: "PATH", value: "/usr/bin" }
+ * const { key, value } = clientReadRow(row); // { key: "PATH", value: "/usr/bin", text: "/usr/bin" }
  */
-export function clientReadRow(row: HTMLTableRowElement): { key: string; value: string } {
+export function clientReadRow(row: HTMLTableRowElement) {
   const [keyCell, valueCell] = row.cells;
   const holder = valueCell?.querySelector("[data-value]") ?? valueCell;
+  const text = holder?.textContent ?? "";
   const isEmpty = valueCell?.querySelector("[data-empty]") !== null;
 
-  return { key: keyCell?.textContent ?? "", value: isEmpty ? "" : (holder?.textContent ?? "") };
+  return { key: keyCell?.textContent ?? "", value: isEmpty ? "" : text, text };
+}
+
+/**
+ * Reports if the filter hides an element.
+ *
+ * @param element A row or a section.
+ * @returns `true` if the filter hides the element or its section.
+ *
+ * @example
+ * clientIsBehindFilter(row); // true for a row that does not match the filter
+ */
+export function clientIsBehindFilter(element: HTMLElement): boolean {
+  return element.hidden || element.closest<HTMLElement>("[data-section]")?.hidden === true;
+}
+
+/**
+ * Reports if the filter and the collapsed sections let an element show.
+ *
+ * @param element A row or a section.
+ * @returns `true` if the element is not behind the filter and not in a closed section.
+ *
+ * @example
+ * clientIsShown(row); // false for a row in a collapsed section
+ */
+export function clientIsShown(element: HTMLElement): boolean {
+  const isInClosedSection = element.closest("details")?.open === false;
+
+  return !clientIsBehindFilter(element) && !isInClosedSection;
 }
 
 /**
@@ -135,18 +180,20 @@ export function clientSyncUrl(): void {
 
   const viewLink = document.querySelector<HTMLAnchorElement>("[data-view-link]");
 
-  if (viewLink) {
-    const other = new URL(url);
-
-    other.hash = "";
-    other.searchParams.delete("redact");
-
-    if (!url.searchParams.has("redact")) {
-      other.searchParams.set("redact", "1");
-    }
-
-    viewLink.href = other.href;
+  if (!viewLink) {
+    return;
   }
+
+  const other = new URL(url);
+
+  other.hash = "";
+  other.searchParams.delete("redact");
+
+  if (!url.searchParams.has("redact")) {
+    other.searchParams.set("redact", "1");
+  }
+
+  viewLink.href = other.href;
 }
 
 /**
@@ -174,57 +221,10 @@ export function clientFilter(): void {
   const apply = () => {
     const query = input.value.trim().toLowerCase();
     const wasFiltering = input.dataset.filtering === "true";
-    let matchCount = 0;
-
-    sections.forEach((section) => {
-      const details = section.querySelector("details");
-      const rows = [...section.querySelectorAll<HTMLTableRowElement>("tr[data-row]")];
-      const navLink = document.querySelector<HTMLElement>(`[data-nav="${section.id}"]`);
-
-      // Keep the open state from before the filter, because the filter opens each section with a match.
-      if (query && !wasFiltering) {
-        section.dataset.wasOpen = String(details?.open ?? true);
-      }
-
-      const matches = rows.filter((row) => {
-        const { key, value } = clientReadRow(row);
-        const isMatch = !query || `${key}\n${value || "empty string"}`.toLowerCase().includes(query);
-
-        row.hidden = !isMatch;
-
-        return isMatch;
-      }).length;
-
-      matchCount += matches;
-      section.hidden = Boolean(query) && matches === 0;
-
-      if (details && query) {
-        details.open = true;
-      }
-
-      if (details && !query && wasFiltering) {
-        details.open = section.dataset.wasOpen !== "false";
-      }
-
-      const sectionCount = section.querySelector<HTMLElement>("[data-section-count]");
-
-      if (sectionCount) {
-        sectionCount.textContent = query ? `${matches} of ${rows.length} rows` : `${rows.length} rows`;
-      }
-
-      const navCount = navLink?.querySelector("[data-nav-count]");
-
-      if (navLink && navCount instanceof HTMLElement) {
-        // A section with no rows, such as the limit probes, shows its own count when no filter is on.
-        const shown = query || rows.length > 0 ? matches : Number(navCount.dataset.total ?? 0);
-
-        navCount.textContent = String(shown);
-        navLink.dataset.empty = String(shown === 0);
-      }
-    });
+    const matchCount = sections.reduce((sum, section) => sum + clientFilterSection(section, query, wasFiltering), 0);
 
     input.dataset.filtering = String(Boolean(query));
-    count.textContent = query ? `${matchCount.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}` : `${total.toLocaleString("en-US")} rows`;
+    count.textContent = query ? `${clientCount(matchCount)} of ${clientCount(total)}` : `${clientCount(total)} rows`;
 
     if (clear) {
       clear.hidden = !query;
@@ -255,6 +255,64 @@ export function clientFilter(): void {
 }
 
 /**
+ * Applies the filter to one section: shows the rows that match, opens the section, and updates its counts.
+ *
+ * @param section The section.
+ * @param query The filter text in small letters. An empty text shows each row.
+ * @param wasFiltering `true` if a filter was on before this change.
+ * @returns The count of the rows that match.
+ *
+ * @example
+ * const matchCount = clientFilterSection(section, "memory", false);
+ */
+export function clientFilterSection(section: HTMLElement, query: string, wasFiltering: boolean): number {
+  const details = section.querySelector("details");
+  const rows = [...section.querySelectorAll<HTMLTableRowElement>("tr[data-row]")];
+
+  // Keep the open state from before the filter, because the filter opens each section with a match.
+  if (query && !wasFiltering) {
+    section.dataset.wasOpen = String(details?.open ?? true);
+  }
+
+  rows.forEach((row) => {
+    const { key, text } = clientReadRow(row);
+
+    row.hidden = Boolean(query) && !`${key}\n${text}`.toLowerCase().includes(query);
+  });
+
+  const matchCount = rows.filter((row) => !row.hidden).length;
+
+  section.hidden = Boolean(query) && matchCount === 0;
+
+  if (details && query) {
+    details.open = true;
+  }
+
+  if (details && !query && wasFiltering) {
+    details.open = section.dataset.wasOpen !== "false";
+  }
+
+  const sectionCount = section.querySelector<HTMLElement>("[data-section-count]");
+
+  if (sectionCount) {
+    sectionCount.textContent = query ? `${matchCount} of ${rows.length} rows` : `${rows.length} rows`;
+  }
+
+  const navLink = document.querySelector<HTMLElement>(`[data-nav="${section.id}"]`);
+  const navCount = navLink?.querySelector<HTMLElement>("[data-nav-count]");
+
+  if (navLink && navCount) {
+    // A section with no rows, such as the limit probes, shows its own count when no filter is on.
+    const shown = query || rows.length > 0 ? matchCount : Number(navCount.dataset.total ?? 0);
+
+    navCount.textContent = String(shown);
+    navLink.dataset.empty = String(shown === 0);
+  }
+
+  return matchCount;
+}
+
+/**
  * Shows a row or a section that a link points to: removes a filter that hides it, and opens its section.
  *
  * @param id The element ID of a row or a section.
@@ -270,9 +328,7 @@ export function clientReveal(id: string): HTMLElement | null {
     return null;
   }
 
-  const isHidden = target.hidden || target.closest<HTMLElement>("[data-section]")?.hidden;
-
-  if (isHidden) {
+  if (clientIsBehindFilter(target)) {
     document.querySelector<HTMLElement>('[data-action="clear-filter"]')?.click();
   }
 
@@ -285,22 +341,6 @@ export function clientReveal(id: string): HTMLElement | null {
   }
 
   return target;
-}
-
-/**
- * Reports if the filter and the collapsed sections let an element show.
- *
- * @param element A row or a section.
- * @returns `true` if the element is not behind the filter and not in a closed section.
- *
- * @example
- * clientIsShown(row); // false for a row in a collapsed section
- */
-export function clientIsShown(element: HTMLElement): boolean {
-  const isBehindFilter = element.hidden || element.closest<HTMLElement>("[data-section]")?.hidden === true;
-  const isInClosedSection = element.closest("details")?.open === false;
-
-  return !isBehindFilter && !isInClosedSection;
 }
 
 /**
@@ -324,6 +364,18 @@ export function clientScrollWhenShown(target: HTMLElement, frames: number): void
 }
 
 /**
+ * Reads the height that the sticky bar and the sticky navigation cover at the top of the page.
+ *
+ * @returns The scroll padding of the page in pixels.
+ *
+ * @example
+ * clientScrollPadding(); // 80
+ */
+export function clientScrollPadding(): number {
+  return Number.parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop);
+}
+
+/**
  * Moves the page to a short distance from a target with no motion, so that the smooth scroll that follows is short.
  * The browser uses more than 1 second for a smooth scroll across some thousand pixels, which is too slow for a jump.
  *
@@ -334,8 +386,7 @@ export function clientScrollWhenShown(target: HTMLElement, frames: number): void
  * clientScrollNear(document.getElementById("memory"));
  */
 export function clientScrollNear(target: Element | null): void {
-  const padding = Number.parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop);
-  const distance = target ? target.getBoundingClientRect().top - padding : -window.scrollY;
+  const distance = target ? target.getBoundingClientRect().top - clientScrollPadding() : -window.scrollY;
   const smoothDistance = 400;
 
   if (Math.abs(distance) > smoothDistance) {
@@ -420,6 +471,20 @@ export function clientSections(): void {
 }
 
 /**
+ * Finds the navigation links of the sections that show. The filter hides a section with no match.
+ *
+ * @returns The links, in the order of the page.
+ *
+ * @example
+ * clientShownNavLinks().map((link) => link.dataset.nav); // ["headers", "env", ...]
+ */
+export function clientShownNavLinks(): HTMLAnchorElement[] {
+  const links = [...document.querySelectorAll<HTMLAnchorElement>("[data-nav]")];
+
+  return links.filter((link) => document.getElementById(link.dataset.nav ?? "")?.getClientRects().length);
+}
+
+/**
  * Marks the section in view in the navigation while the page scrolls, and shows the control that goes back to the top.
  * If the navigation is longer than its box, the function also scrolls the navigation to the marked section.
  *
@@ -432,7 +497,6 @@ export function clientNavigation(): void {
   const nav = document.querySelector<HTMLElement>("[data-nav-root]");
   const marker = document.querySelector<HTMLElement>("[data-nav-marker]");
   const top = document.querySelector<HTMLElement>("[data-top]");
-  const links = [...document.querySelectorAll<HTMLAnchorElement>("[data-nav]")];
   let isQueued = false;
 
   if (!nav || !marker) {
@@ -443,12 +507,13 @@ export function clientNavigation(): void {
     isQueued = false;
 
     // A section is in view when its top is above the line below the sticky bar.
-    const line = Number.parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) + 2;
-    const shown = links.filter((link) => document.getElementById(link.dataset.nav ?? "")?.getClientRects().length);
+    const line = clientScrollPadding() + 2;
+    const shown = clientShownNavLinks();
     const passed = shown.filter((link) => (document.getElementById(link.dataset.nav ?? "")?.getBoundingClientRect().top ?? Infinity) <= line);
     const isAtEnd = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
     const active = isAtEnd && window.scrollY > 0 ? shown.at(-1) : passed.at(-1);
-    const previous = links.find((link) => link.getAttribute("aria-current") === "true");
+    // Read the marked link from all links, because the filter can hide the section of the marked link.
+    const previous = document.querySelector<HTMLAnchorElement>('[data-nav][aria-current="true"]') ?? undefined;
 
     if (top) {
       top.dataset.visible = String(window.scrollY > window.innerHeight * 0.6);
@@ -478,6 +543,7 @@ export function clientNavigation(): void {
     }
   };
 
+  // Update one time for each frame, because the browser sends many scroll events in one frame.
   const queue = () => {
     if (!isQueued) {
       isQueued = true;
@@ -506,8 +572,46 @@ export function clientNavigation(): void {
 }
 
 /**
+ * Finds the sections and the rows that have each word of a text, for the jump dialog. With no text, the result is the sections.
+ *
+ * @param text The text of the search field.
+ * @returns The 40 best matches at most. A match in the key comes before a match in the value, and a section comes before a row.
+ *
+ * @example
+ * clientFindEntries("memory limit")[0]; // { id: "memory-Memory-limit", title: "Memory", isSection: false, key: "Memory limit", value: "512.00 MiB" }
+ */
+export function clientFindEntries(text: string) {
+  const terms = text.toLowerCase().split(/\s+/).filter(Boolean);
+  const phrase = terms.join(" ");
+  const maxResults = 40;
+  const sections = [...document.querySelectorAll<HTMLElement>("[data-section]")];
+
+  const entries = sections.flatMap((section) => {
+    const title = section.querySelector("h2")?.textContent ?? "";
+    const rows = [...section.querySelectorAll<HTMLTableRowElement>("tr[data-row]")].map((row) => {
+      const { key, value } = clientReadRow(row);
+
+      return { id: row.id, title, isSection: false, key, value };
+    });
+
+    return [{ id: section.id, title, isSection: true, key: title, value: `${rows.length} rows` }, ...rows];
+  });
+
+  return entries
+    .filter((entry) => (terms.length === 0 ? entry.isSection : terms.every((term) => `${entry.title} ${entry.key} ${entry.value}`.toLowerCase().includes(term))))
+    .map((entry) => {
+      const key = entry.key.toLowerCase();
+      const rank = key === phrase ? 0 : key.startsWith(phrase) ? 1 : key.includes(phrase) ? 2 : 3;
+
+      return { entry, rank: entry.isSection ? rank - 0.5 : rank };
+    })
+    .sort((a, b) => a.rank - b.rank)
+    .slice(0, maxResults)
+    .map(({ entry }) => entry);
+}
+
+/**
  * Makes the jump dialog: a search field that finds a section or a row by its name or its value, and goes to it.
- * With no text, the list shows the sections.
  *
  * @returns Nothing.
  *
@@ -519,7 +623,6 @@ export function clientPalette(): void {
   const list = document.querySelector<HTMLElement>("[data-palette-list]");
   const input = dialog?.querySelector<HTMLInputElement>("input");
   const opener = document.querySelector<HTMLElement>('[data-action="open-palette"]');
-  const maxResults = 40;
   let selected = 0;
 
   if (!dialog || !list || !input) {
@@ -541,52 +644,30 @@ export function clientPalette(): void {
   };
 
   const render = () => {
-    const terms = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const first = terms.join(" ");
-    const sections = [...document.querySelectorAll<HTMLElement>("[data-section]")];
+    const options = clientFindEntries(input.value).map((entry, index) => {
+      const option = document.createElement("li");
+      const key = document.createElement("span");
+      const meta = document.createElement("span");
+      const value = document.createElement("span");
 
-    const entries = sections.flatMap((section) => {
-      const title = section.querySelector("h2")?.textContent ?? "";
-      const rows = [...section.querySelectorAll<HTMLTableRowElement>("tr[data-row]")].map((row) => ({ id: row.id, title, isSection: false, ...clientReadRow(row) }));
+      option.id = `palette-option-${index}`;
+      option.className = "vbg-custom-palette-option";
+      option.setAttribute("role", "option");
+      option.dataset.target = entry.id;
+      key.textContent = entry.key;
+      key.className = "vbg-custom-fit";
+      meta.textContent = entry.isSection ? "Section" : entry.title;
+      meta.className = "vbg-custom-palette-meta";
+      value.textContent = entry.value.slice(0, 200);
+      value.className = "vbg-custom-palette-value vbg-custom-fit";
+      option.append(key, meta, value);
 
-      return [{ id: section.id, title, isSection: true, key: title, value: `${rows.length} rows` }, ...rows];
+      return option;
     });
 
-    const results = entries
-      .filter((entry) => (terms.length === 0 ? entry.isSection : terms.every((term) => `${entry.title} ${entry.key} ${entry.value}`.toLowerCase().includes(term))))
-      .map((entry) => {
-        const key = entry.key.toLowerCase();
-        const rank = key === first ? 0 : key.startsWith(first) ? 1 : key.includes(first) ? 2 : 3;
+    list.replaceChildren(...options);
 
-        return { entry, rank: entry.isSection ? rank - 0.5 : rank };
-      })
-      .sort((a, b) => a.rank - b.rank)
-      .slice(0, maxResults);
-
-    list.replaceChildren(
-      ...results.map(({ entry }, index) => {
-        const option = document.createElement("li");
-        const key = document.createElement("span");
-        const meta = document.createElement("span");
-        const value = document.createElement("span");
-
-        option.id = `palette-option-${index}`;
-        option.className = "vbg-custom-palette-option";
-        option.setAttribute("role", "option");
-        option.dataset.target = entry.id;
-        key.textContent = entry.key;
-        key.className = "vbg-custom-fit";
-        meta.textContent = entry.isSection ? "Section" : entry.title;
-        meta.className = "vbg-custom-palette-meta";
-        value.textContent = entry.value.slice(0, 200);
-        value.className = "vbg-custom-palette-value vbg-custom-fit";
-        option.append(key, meta, value);
-
-        return option;
-      }),
-    );
-
-    if (results.length === 0) {
+    if (options.length === 0) {
       const empty = document.createElement("li");
 
       empty.className = "vbg-custom-palette-option vbg-custom-palette-meta";
@@ -645,11 +726,13 @@ export function clientPalette(): void {
  * clientCopyControls();
  */
 export function clientCopyControls(): void {
+  const controls = [
+    { kind: "value", text: "Copy value", title: "Copy the value. With the focus in the row, press c" },
+    { kind: "row", text: "Copy row", title: "Copy the key and the value. With the focus in the row, press r" },
+  ];
+
   document.querySelectorAll<HTMLElement>("[data-actions]").forEach((cell) => {
-    const buttons = [
-      ["value", "Copy value", "Copy the value. With the focus in the row, press c"],
-      ["row", "Copy row", "Copy the key and the value. With the focus in the row, press r"],
-    ].map(([kind = "", text = "", title = ""]) => {
+    const buttons = controls.map(({ kind, text, title }) => {
       const button = document.createElement("button");
 
       button.type = "button";
@@ -665,41 +748,76 @@ export function clientCopyControls(): void {
     cell.append(...buttons);
   });
 
-  document.addEventListener("click", async (event) => {
+  // One listener on the page serves the 2 controls of each row and the Markdown control.
+  document.addEventListener("click", (event) => {
     const element = event.target instanceof Element ? event.target : null;
     const button = element?.closest<HTMLElement>("[data-copy]");
-    const row = button?.closest<HTMLTableRowElement>("tr[data-row]");
+    const markdownLink = element?.closest<HTMLAnchorElement>('[data-action="copy-markdown"]');
 
-    if (button && row) {
-      const { key, value } = clientReadRow(row);
-      const isEnv = row.closest<HTMLElement>("[data-section]")?.dataset.rowFormat === "env";
-      const isRowCopy = button.dataset.copy === "row";
-
-      await clientCopy(isRowCopy ? `${key}${isEnv ? "=" : ": "}${value}` : value, isRowCopy ? `Copied the row ${key}` : `Copied the value of ${key}`);
-      button.dataset.copied = "true";
-      window.setTimeout(() => (button.dataset.copied = "false"), 1200);
+    if (button) {
+      clientCopyRow(button);
     }
 
-    const markdown = element?.closest<HTMLAnchorElement>('[data-action="copy-markdown"]');
-
-    if (markdown) {
+    if (markdownLink) {
       event.preventDefault();
-
-      try {
-        const response = await fetch(markdown.href);
-        const text = await response.text();
-
-        if (!response.ok) {
-          throw new Error(String(response.status));
-        }
-
-        await clientCopy(text, `Copied the redacted snapshot as Markdown, ${text.length.toLocaleString("en-US")} characters`);
-      } catch {
-        // If the request fails, open the Markdown text, so that the reader can copy it by hand.
-        window.location.href = markdown.href;
-      }
+      clientCopyMarkdown(markdownLink);
     }
   });
+}
+
+/**
+ * Copies the value or the full row of a copy control, and marks the control for a short time.
+ *
+ * @param button The copy control of a row.
+ * @returns A promise that resolves after the copy.
+ *
+ * @example
+ * await clientCopyRow(button); // The clipboard has "PATH=/usr/bin" for the "Copy row" control of an environment variable.
+ */
+export async function clientCopyRow(button: HTMLElement): Promise<void> {
+  const row = button.closest<HTMLTableRowElement>("tr[data-row]");
+
+  if (!row) {
+    return;
+  }
+
+  const { key, value } = clientReadRow(row);
+  const isEnv = row.closest<HTMLElement>("[data-section]")?.dataset.rowFormat === "env";
+
+  if (button.dataset.copy === "row") {
+    // An environment variable gets the form of a shell assignment.
+    await clientCopy(`${key}${isEnv ? "=" : ": "}${value}`, `Copied the row ${key}`);
+  } else {
+    await clientCopy(value, `Copied the value of ${key}`);
+  }
+
+  button.dataset.copied = "true";
+  window.setTimeout(() => (button.dataset.copied = "false"), 1200);
+}
+
+/**
+ * Downloads the redacted snapshot as Markdown and copies it.
+ *
+ * @param link The link to the Markdown route.
+ * @returns A promise that resolves after the copy.
+ *
+ * @example
+ * await clientCopyMarkdown(link);
+ */
+export async function clientCopyMarkdown(link: HTMLAnchorElement): Promise<void> {
+  try {
+    const response = await fetch(link.href);
+    const text = await response.text();
+
+    if (!response.ok) {
+      throw new Error(String(response.status));
+    }
+
+    await clientCopy(text, `Copied the redacted snapshot as Markdown, ${clientCount(text.length)} characters`);
+  } catch {
+    // If the request fails, open the Markdown text, so that the reader can copy it by hand.
+    window.location.href = link.href;
+  }
 }
 
 /**
@@ -728,58 +846,245 @@ export function clientLongValues(): void {
 }
 
 /**
- * Runs one limit probe from the browser and measures the result.
+ * Shows the state and the text of a probe in its status line. The line keeps its height, so the text moves no content.
  *
- * @param kind The probe: `sleep`, `stream`, `size`, or `ws`.
- * @param form The form of the probe, which holds the value of the request.
+ * @param status The status line of the probe.
+ * @param state The state: `idle`, `running`, `pass`, or `fail`.
+ * @param text The text.
+ * @returns Nothing.
+ *
+ * @example
+ * clientSetStatus(status, "running", "Running");
+ */
+export function clientSetStatus(status: Element | null | undefined, state: string, text: string): void {
+  if (status instanceof HTMLElement) {
+    status.dataset.state = state;
+    status.textContent = text;
+    status.title = text;
+  }
+}
+
+/**
+ * Builds the text for a probe that the server refused because the probe limit is full.
+ *
+ * @param response The response with status 429.
+ * @returns The text, with the wait time from the `Retry-After` header.
+ *
+ * @example
+ * clientLimitText(response); // "Fail: the probe limit is full. Try again in 42 s."
+ */
+export function clientLimitText(response: Response): string {
+  return `Fail: the probe limit is full. Try again in ${response.headers.get("retry-after") ?? "60"} s.`;
+}
+
+/**
+ * Makes the control of each probe panel run its probe and show the result in the rows of its section.
+ * One request to the server gives one text for each probe row. Each row keeps its height, so a result moves no content.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientProbePanels();
+ */
+export function clientProbePanels(): void {
+  document.querySelectorAll<HTMLAnchorElement>('[data-action="run-probe"]').forEach((link) => {
+    const status = link.closest("[data-probe-panel]")?.querySelector("[data-probe-status]");
+
+    clientSetStatus(status, "idle", "Not run");
+    link.setAttribute("role", "button");
+    link.addEventListener("click", async (event) => {
+      event.preventDefault();
+
+      const isRunning = link.getAttribute("aria-disabled") === "true";
+
+      if (isRunning) {
+        return;
+      }
+
+      link.setAttribute("aria-disabled", "true");
+      clientSetStatus(status, "running", `Running. Each request has a timeout of ${link.dataset.timeoutSeconds} s.`);
+
+      const result = await clientRunPanelProbe(link);
+
+      clientSetStatus(status, result.startsWith("Fail") ? "fail" : "pass", result);
+      link.removeAttribute("aria-disabled");
+    });
+  });
+}
+
+/**
+ * Runs the probe of one panel and shows its result in the probe rows of the section and in the summary.
+ *
+ * @param link The control of the panel, which links to the route of the probe.
+ * @returns The text for the status line. The text starts with "Fail" if the probe gave no result.
+ *
+ * @example
+ * const text = await clientRunPanelProbe(link); // "Done at 12:00:00 UTC. The rows below show the result. Run the probe again for a new result."
+ */
+export async function clientRunPanelProbe(link: HTMLAnchorElement): Promise<string> {
+  try {
+    const response = await fetch(link.href);
+
+    if (response.status === 429) {
+      return clientLimitText(response);
+    }
+
+    if (!response.ok) {
+      return `Fail: the answer has status ${response.status}.`;
+    }
+
+    const body = await response.json();
+    const time = `${new Date().toISOString().slice(11, 19)} UTC`;
+
+    Object.entries<string>(body.rows).forEach(([name, text]) => {
+      const value = link.closest("[data-section]")?.querySelector<HTMLElement>(`[data-probe-value="${name}"] [data-value]`);
+
+      if (value) {
+        value.textContent = text;
+        value.title = text;
+        value.classList.remove("vbg-custom-empty");
+      }
+    });
+
+    if (body.egress) {
+      clientShowEgress(body.egress.ipv4?.ip ?? body.egress.ipv6?.ip, time);
+    }
+
+    return `Done at ${time}. The rows below show the result. Run the probe again for a new result.`;
+  } catch {
+    return "Fail: the server did not answer.";
+  }
+}
+
+/**
+ * Shows the egress address of the outbound probe in the summary. The summary keeps one line for the address, so the address moves no content.
+ *
+ * @param address The egress address, or `undefined` if the probe got no address.
+ * @param time The time of the probe.
+ * @returns Nothing.
+ *
+ * @example
+ * clientShowEgress("203.0.113.7", "12:00:00 UTC");
+ */
+export function clientShowEgress(address: string | undefined, time: string): void {
+  const link = document.querySelector<HTMLElement>('[data-probe-summary="egress"] a');
+  const value = link?.parentElement;
+
+  if (!link || !value) {
+    return;
+  }
+
+  link.textContent = address ?? "No address";
+  value.setAttribute("title", address ?? "The outbound probe got no address");
+
+  if (value.nextElementSibling) {
+    value.nextElementSibling.textContent = `Outbound probe at ${time}`;
+  }
+}
+
+/**
+ * Makes each limit probe form run its probe from the browser and show the result in its status line.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientLimitProbes();
+ */
+export function clientLimitProbes(): void {
+  document.querySelectorAll<HTMLFormElement>("[data-probe-form]").forEach((form) => {
+    const status = form.querySelector("[data-probe-status]");
+    const button = form.querySelector<HTMLButtonElement>("button[type=submit]");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+
+      if (!button || button.disabled) {
+        return;
+      }
+
+      button.disabled = true;
+      clientSetStatus(status, "running", "Running");
+
+      const isWebSocketProbe = form.dataset.probeForm === "ws";
+      const text = isWebSocketProbe ? await clientRunWebSocketProbe(form) : await clientRunRequestProbe(form, (progress) => clientSetStatus(status, "running", progress));
+
+      clientSetStatus(status, text.startsWith("Fail") ? "fail" : "pass", text);
+      button.disabled = false;
+    });
+  });
+}
+
+/**
+ * Runs the WebSocket probe: opens a WebSocket to the server and sends 3 messages, which the server sends back.
+ *
+ * @param form The form of the probe. Its action is the path of the WebSocket route.
+ * @returns A promise of the result text, which starts with "Pass" or "Fail".
+ *
+ * @example
+ * const text = await clientRunWebSocketProbe(form);
+ */
+export function clientRunWebSocketProbe(form: HTMLFormElement): Promise<string> {
+  const start = performance.now();
+  const url = new URL(form.action);
+  const messageCount = 3;
+
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+
+  return new Promise((resolve) => {
+    const socket = new WebSocket(url);
+    const trips: number[] = [];
+    let sentAt = 0;
+    let openedAfter = 0;
+
+    const send = () => {
+      sentAt = performance.now();
+      socket.send("sysdump probe");
+    };
+
+    socket.addEventListener("open", () => {
+      openedAfter = Math.round(performance.now() - start);
+      send();
+    });
+    socket.addEventListener("message", () => {
+      trips.push(performance.now() - sentAt);
+
+      if (trips.length === messageCount) {
+        socket.close();
+        return;
+      }
+
+      send();
+    });
+    socket.addEventListener("close", (event) => {
+      if (trips.length < messageCount) {
+        const elapsed = Math.round(performance.now() - start);
+
+        resolve(`Fail after ${clientCount(elapsed)} ms: the connection closed with code ${event.code} after ${trips.length} of ${messageCount} messages. The platform, a proxy, or the probe limit refused the upgrade.`);
+        return;
+      }
+
+      resolve(`Pass: the upgrade took ${clientCount(openedAfter)} ms, and the fastest of ${messageCount} messages came back in ${Math.min(...trips).toFixed(1)} ms. The platform permits WebSocket connections to this server.`);
+    });
+  });
+}
+
+/**
+ * Runs the sleep, the stream, or the size probe: sends the request of the form and measures the answer.
+ *
+ * @param form The form of the probe, which holds the route and the value of the request.
  * @param onProgress Gets a text while the probe runs.
  * @returns A promise of the result text. The text starts with "Pass" or "Fail", or with "Streamed" or "Buffered" for the stream probe.
  *
  * @example
- * const text = await clientRunProbe("sleep", form, (progress) => console.log(progress));
+ * const text = await clientRunRequestProbe(form, (progress) => console.log(progress));
  */
-export async function clientRunProbe(kind: string, form: HTMLFormElement, onProgress: (text: string) => void): Promise<string> {
+export async function clientRunRequestProbe(form: HTMLFormElement, onProgress: (text: string) => void): Promise<string> {
+  const kind = form.dataset.probeForm;
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
-  const count = (value: number) => value.toLocaleString("en-US");
   const query = new URLSearchParams();
 
   new FormData(form).forEach((value, name) => query.set(name, String(value)));
-
-  if (kind === "ws") {
-    return new Promise((resolve) => {
-      const socket = new WebSocket(`${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
-      const trips: number[] = [];
-      let sentAt = 0;
-      let openedAfter = 0;
-
-      socket.addEventListener("open", () => {
-        openedAfter = elapsed();
-        sentAt = performance.now();
-        socket.send("sysdump probe");
-      });
-      socket.addEventListener("message", () => {
-        trips.push(performance.now() - sentAt);
-
-        if (trips.length === 3) {
-          socket.close();
-          return;
-        }
-
-        sentAt = performance.now();
-        socket.send("sysdump probe");
-      });
-      socket.addEventListener("close", (event) => {
-        const fastest = Math.min(...trips);
-
-        resolve(
-          trips.length === 3
-            ? `Pass: the upgrade took ${count(openedAfter)} ms, and the fastest of 3 messages came back in ${fastest.toFixed(1)} ms. The platform permits WebSocket connections to this server.`
-            : `Fail after ${count(elapsed())} ms: the connection closed with code ${event.code} after ${trips.length} of 3 messages. The platform, a proxy, or the probe limit refused the upgrade.`,
-        );
-      });
-    });
-  }
 
   const timer = window.setInterval(() => onProgress(`Running: ${(elapsed() / 1000).toFixed(1)} s`), 200);
 
@@ -787,11 +1092,11 @@ export async function clientRunProbe(kind: string, form: HTMLFormElement, onProg
     const response = await fetch(`${form.action}?${query}`);
 
     if (response.status === 429) {
-      return `Fail: the probe limit is full. Try again in ${response.headers.get("retry-after") ?? "60"} s.`;
+      return clientLimitText(response);
     }
 
     if (!response.ok || !response.body) {
-      return `Fail after ${count(elapsed())} ms: the answer has status ${response.status}. The platform stopped the request, or the value is not in the limits.`;
+      return `Fail after ${clientCount(elapsed())} ms: the answer has status ${response.status}. The platform stopped the request, or the value is not in the limits.`;
     }
 
     const reader = response.body.getReader();
@@ -805,147 +1110,62 @@ export async function clientRunProbe(kind: string, form: HTMLFormElement, onProg
       arrivals.push(elapsed());
       bytes += chunk.value.length;
 
+      // The size probe sends many megabytes of zero bytes, so the script does not keep them as text.
       if (kind !== "size") {
         text += decoder.decode(chunk.value, { stream: true });
       }
     }
 
     if (kind === "sleep") {
-      return `Pass: the server answered after ${count(JSON.parse(text).sleptMs)} ms. The platform permits a request of this duration.`;
+      return `Pass: the server answered after ${clientCount(JSON.parse(text).sleptMs)} ms. The platform permits a request of this duration.`;
     }
 
     if (kind === "size") {
       const expected = Number(response.headers.get("content-length") ?? query.get("bytes"));
 
       return bytes === expected
-        ? `Pass: ${count(bytes)} bytes arrived in ${count(elapsed())} ms. The platform permits a response of this size.`
-        : `Fail: ${count(bytes)} of ${count(expected)} bytes arrived in ${count(elapsed())} ms.`;
+        ? `Pass: ${clientCount(bytes)} bytes arrived in ${clientCount(elapsed())} ms. The platform permits a response of this size.`
+        : `Fail: ${clientCount(bytes)} of ${clientCount(expected)} bytes arrived in ${clientCount(elapsed())} ms.`;
     }
 
-    const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    const sentOver = lines.at(-1)?.elapsedMs ?? 0;
-    const arrivedOver = (arrivals.at(-1) ?? 0) - (arrivals[0] ?? 0);
-    const isComplete = lines.length === lines[0]?.of;
-
-    // If the chunks arrive in less than half of the time that the server used to send them, something held them back.
-    const isStreamed = arrivedOver >= sentOver / 2;
-
-    if (!isComplete) {
-      return `Fail after ${count(elapsed())} ms: ${lines.length} of ${lines[0]?.of ?? "?"} chunks arrived, then the connection closed.`;
-    }
-
-    return isStreamed
-      ? `Streamed: ${lines.length} chunks arrived over ${count(arrivedOver)} ms, and the server sent them over ${count(sentOver)} ms. The platform does not hold the response.`
-      : `Buffered: ${lines.length} chunks arrived in ${count(arrivedOver)} ms, but the server sent them over ${count(sentOver)} ms. The platform or a proxy holds the response until the end.`;
+    return clientStreamResult(text, arrivals, elapsed());
   } catch {
-    return `Fail after ${count(elapsed())} ms: the connection closed with no complete answer. The platform or a proxy stopped the request.`;
+    return `Fail after ${clientCount(elapsed())} ms: the connection closed with no complete answer. The platform or a proxy stopped the request.`;
   } finally {
     window.clearInterval(timer);
   }
 }
 
 /**
- * Makes the probe controls show their result in the page. The space of each result is in the page from the start,
- * so a result that arrives later moves no content.
+ * Builds the result text of the stream probe. The probe compares the time that the server used to send the chunks
+ * with the time that the chunks used to arrive.
  *
- * @returns Nothing.
+ * @param text The body of the response: one JSON object in each line, with the chunk number, the chunk count, and the send time.
+ * @param arrivals The arrival time of each chunk of the body in milliseconds.
+ * @param elapsedMs The time of the full request in milliseconds.
+ * @returns The result text, which starts with "Streamed", "Buffered", or "Fail".
  *
  * @example
- * clientProbes();
+ * clientStreamResult('{"chunk":1,"of":2,"elapsedMs":0}\n{"chunk":2,"of":2,"elapsedMs":500}\n', [20, 520], 530); // "Streamed: 2 chunks arrived over 500 ms, ..."
  */
-export function clientProbes(): void {
-  const setStatus = (status: Element | null | undefined, state: string, text: string) => {
-    if (status instanceof HTMLElement) {
-      status.dataset.state = state;
-      status.textContent = text;
-      status.title = text;
-    }
-  };
+export function clientStreamResult(text: string, arrivals: number[], elapsedMs: number): string {
+  const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const chunkCount = lines[0]?.of ?? "?";
+  const sentOver = lines.at(-1)?.elapsedMs ?? 0;
+  const arrivedOver = (arrivals.at(-1) ?? 0) - (arrivals[0] ?? 0);
 
-  // The outbound probes: one request to the server, which gives one text for each probe row of the section.
-  document.querySelectorAll<HTMLAnchorElement>('[data-action="run-probe"]').forEach((link) => {
-    const status = link.closest("[data-probe-panel]")?.querySelector("[data-probe-status]");
-    const section = link.closest("[data-section]");
+  if (lines.length !== chunkCount) {
+    return `Fail after ${clientCount(elapsedMs)} ms: ${lines.length} of ${chunkCount} chunks arrived, then the connection closed.`;
+  }
 
-    setStatus(status, "idle", "Not run");
-    link.setAttribute("role", "button");
-    link.addEventListener("click", async (event) => {
-      event.preventDefault();
+  // If the chunks arrive in less than half of the time that the server used to send them, something held them back.
+  const isStreamed = arrivedOver >= sentOver / 2;
 
-      if (link.getAttribute("aria-disabled") === "true") {
-        return;
-      }
+  if (!isStreamed) {
+    return `Buffered: ${lines.length} chunks arrived in ${clientCount(arrivedOver)} ms, but the server sent them over ${clientCount(sentOver)} ms. The platform or a proxy holds the response until the end.`;
+  }
 
-      link.setAttribute("aria-disabled", "true");
-      setStatus(status, "running", "Running. Each request has a timeout of 3 s.");
-
-      try {
-        const response = await fetch(link.href);
-
-        if (!response.ok) {
-          const isLimit = response.status === 429;
-
-          setStatus(status, "fail", isLimit ? `Fail: the probe limit is full. Try again in ${response.headers.get("retry-after") ?? "60"} s.` : `Fail: the answer has status ${response.status}.`);
-          return;
-        }
-
-        const body = await response.json();
-
-        Object.entries<string>(body.rows).forEach(([name, text]) => {
-          const value = section?.querySelector<HTMLElement>(`[data-probe-value="${name}"] [data-value]`);
-
-          if (value) {
-            value.textContent = text;
-            value.title = text;
-            value.classList.remove("vbg-custom-empty");
-          }
-        });
-        const time = `${new Date().toISOString().slice(11, 19)} UTC`;
-        const address = body.egress?.ipv4?.ip ?? body.egress?.ipv6?.ip;
-        const summaryLink = document.querySelector<HTMLElement>('[data-probe-summary="egress"] a');
-
-        // The summary keeps one line for the egress address, so the address moves no content.
-        if (summaryLink && body.egress) {
-          summaryLink.textContent = address ?? "No address";
-          summaryLink.parentElement?.setAttribute("title", address ?? "The outbound probe got no address");
-
-          const detail = summaryLink.parentElement?.nextElementSibling;
-
-          if (detail) {
-            detail.textContent = `Outbound probe at ${time}`;
-          }
-        }
-
-        setStatus(status, "pass", `Done at ${time}. The rows below show the result. Run the probe again for a new result.`);
-      } catch {
-        setStatus(status, "fail", "Fail: the server did not answer.");
-      } finally {
-        link.removeAttribute("aria-disabled");
-      }
-    });
-  });
-
-  // The limit probes: the browser measures the answer of the route.
-  document.querySelectorAll<HTMLFormElement>("[data-probe-form]").forEach((form) => {
-    const status = form.querySelector("[data-probe-status]");
-    const button = form.querySelector<HTMLButtonElement>("button[type=submit]");
-
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-
-      if (!button || button.disabled) {
-        return;
-      }
-
-      button.disabled = true;
-      setStatus(status, "running", "Running");
-
-      const text = await clientRunProbe(form.dataset.probeForm ?? "", form, (progress) => setStatus(status, "running", progress));
-
-      setStatus(status, text.startsWith("Fail") ? "fail" : "pass", text);
-      button.disabled = false;
-    });
-  });
+  return `Streamed: ${lines.length} chunks arrived over ${clientCount(arrivedOver)} ms, and the server sent them over ${clientCount(sentOver)} ms. The platform does not hold the response.`;
 }
 
 /**
@@ -993,7 +1213,7 @@ export function clientKeyboard(): void {
     }
 
     if (event.key === "j" || event.key === "k") {
-      const links = [...document.querySelectorAll<HTMLElement>("[data-nav]")].filter((link) => document.getElementById(link.dataset.nav ?? "")?.getClientRects().length);
+      const links = clientShownNavLinks();
       const current = links.findIndex((link) => link.getAttribute("aria-current") === "true");
       const next = links[Math.max(0, Math.min(current + (event.key === "j" ? 1 : -1), links.length - 1))];
 

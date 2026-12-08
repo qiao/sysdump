@@ -2,7 +2,7 @@
 
 import type { Row, Section, Snapshot } from "./collect.ts";
 import { INSTANCE_ID } from "./collect.ts";
-import { EMPTY_TEXT, MAX_ACTIVE_PROBES, MAX_PROBES, MAX_SIZE_BYTES, MAX_SLEEP_MS, MAX_STREAM_MS, MAX_WEBSOCKET_MESSAGES, MAX_WEBSOCKET_MS, NOT_RUN_TEXT, REDACTED, WEBSOCKET_PATH } from "./config.ts";
+import { EMPTY_TEXT, MAX_ACTIVE_PROBES, MAX_PROBES, MAX_SIZE_BYTES, MAX_SLEEP_MS, MAX_STREAM_MS, MAX_WEBSOCKET_MESSAGES, MAX_WEBSOCKET_MS, NOT_RUN_TEXT, OUTBOUND_TIMEOUT_MS, REDACTED, WEBSOCKET_PATH } from "./config.ts";
 import { isRedactedView } from "./redact.ts";
 import { buildSummary, type SummaryItem } from "./summary.ts";
 import { escapeHtml, formatBytes, formatCount, toUniqueNames } from "./text.ts";
@@ -33,8 +33,10 @@ interface NumberField {
 interface LimitProbe {
   /** The name of the probe. The browser script reads it to select the measurement. */
   kind: string;
-  /** The route that the form sends its fields to. A probe with no route needs the browser script. */
-  route?: string;
+  /** The route of the probe. The form sends its fields to this route. */
+  route: string;
+  /** `true` if the probe runs only in the browser script. Each other probe also works with no script: the browser then opens the result of the route. */
+  isScriptOnly?: boolean;
   title: string;
   /** The HTML that says what the probe does, with its maximum. */
   description: string;
@@ -71,6 +73,8 @@ const LIMIT_PROBES: LimitProbe[] = [
   },
   {
     kind: "ws",
+    route: WEBSOCKET_PATH,
+    isScriptOnly: true,
     title: "WebSocket upgrade",
     description: `The page opens a WebSocket to <span class="vbg-mono">${WEBSOCKET_PATH}</span> and sends 3 messages, which the server sends back. The connection closes after ${MAX_WEBSOCKET_MS / 1000} s or ${MAX_WEBSOCKET_MESSAGES} messages.`,
     fields: [],
@@ -186,7 +190,7 @@ ${head}
 <a class="vbg-skip-link" href="#main">Skip to content</a>
 <header class="vbg-custom-bar">
 <a class="vbg-custom-brand vbg-mono" href="#top">sysdump</a>
-<form class="vbg-custom-filter" role="search" method="get" action="/" data-filter-form>
+<form class="vbg-custom-filter" role="search" method="get" action="/">
 ${redactInput}${collapsedInput}
 <label class="vbg-visually-hidden" for="filter">Filter rows in all sections</label>
 <input id="filter" name="q" type="search" value="${escapeHtml(view.query)}" placeholder="Filter rows" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="filter-count" aria-keyshortcuts="/">
@@ -316,7 +320,7 @@ function renderSection({ id, title, keyLabel, rows, mono, probe }: Section, { ma
     ? `<div class="vbg-custom-probe" data-probe-panel>
 <p class="vbg-helper">${escapeHtml(probe.description)}</p>
 <div class="vbg-custom-probe-controls">
-<a class="vbg-button" href="${probe.route}" data-action="run-probe">${escapeHtml(probe.action)}</a>
+<a class="vbg-button" href="${probe.route}" data-action="run-probe" data-timeout-seconds="${OUTBOUND_TIMEOUT_MS / 1000}">${escapeHtml(probe.action)}</a>
 </div>
 <p class="vbg-custom-probe-status" role="status" data-probe-status>Not run. With no script, the button opens the JSON result.</p>
 </div>`
@@ -399,7 +403,7 @@ interface RenderLimitProbesOptions {
 function renderLimitProbes({ isOpen, isHidden }: RenderLimitProbesOptions): string {
   const id = PROBES_SECTION_ID;
 
-  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section data-no-rows${isHidden ? " hidden" : ""}>
+  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section${isHidden ? " hidden" : ""}>
 <details class="vbg-custom-details"${isOpen ? " open" : ""}>
 <summary>
 <h2 id="${id}-title" class="vbg-heading-24">Limit probes</h2>
@@ -426,10 +430,9 @@ ${LIMIT_PROBES.map(renderLimitProbe).join("\n")}
  * renderLimitProbe(LIMIT_PROBES[0]); // '<form class="vbg-custom-probe" method="get" action="/sleep" data-probe-form="sleep">...'
  */
 function renderLimitProbe(probe: LimitProbe): string {
-  // A form with a route also works with no script: the browser then opens the result of the route.
-  const attributes = probe.route ? `method="get" action="${probe.route}" data-probe-form="${probe.kind}"` : `data-probe-form="${probe.kind}" data-needs-script`;
+  const scriptOnly = probe.isScriptOnly ? " data-needs-script" : "";
 
-  return `<form class="vbg-custom-probe" ${attributes}>
+  return `<form class="vbg-custom-probe" method="get" action="${probe.route}" data-probe-form="${probe.kind}"${scriptOnly}>
 <div class="vbg-custom-probe-text">
 <h3 class="vbg-heading-16">${probe.title}</h3>
 <p class="vbg-helper">${probe.description}</p>
