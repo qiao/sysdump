@@ -29,6 +29,39 @@ const MIN_PASSWORD_LENGTH = 12;
 // The page shows this text in place of the password and the session cookie.
 const REDACTED = "[redacted]";
 
+// The redacted view hides the value of a variable or a header whose name has one of these words.
+const SECRET_NAME_WORDS: ReadonlySet<string> = new Set([
+  "apikey", "auth", "authorization", "bearer", "cert", "certificate", "cookie", "cookies", "credential", "credentials", "dsn", "jwt", "key", "keys",
+  "oidc", "otp", "pass", "passwd", "password", "private", "pwd", "salt", "secret", "secrets", "session", "sig", "signature", "token", "tokens",
+]);
+
+// The sections where the label of a row is the name of a variable or a header.
+const SECTIONS_WITH_SECRET_NAMES: ReadonlySet<string> = new Set(["headers", "env"]);
+
+// The redacted view hides each part of a value that has one of these shapes, in each section.
+const SECRET_SHAPES = [
+  // A private key in PEM format.
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  // A JSON Web Token: 3 base64url parts, where the first part starts with the encoded text {".
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g,
+  // The value of an Authorization header.
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  // The password in a URL, such as postgres://user:password@host.
+  /(?<=:\/\/[^\s:/@]*:)[^\s@/]+(?=@)/g,
+  // Token formats of common services, which start with a fixed prefix.
+  /\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_\w{20,}/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\bAIza[\w-]{35}/g,
+  // Hexadecimal text of 32 characters or more, such as a hash or a key.
+  /\b[a-f0-9]{32,}\b/gi,
+];
+
+// Text of 32 characters or more with no space and no slash. `looksRandom` then examines if the text looks random.
+const LONG_TOKEN = /[A-Za-z0-9+_=-]{32,}/g;
+
 // Separates the keys of sysdump from other uses of the same password.
 const KEY_SALT = "sysdump-v1";
 
@@ -258,6 +291,7 @@ type Route = (context: RouteContext) => Promise<void> | void;
 const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
   ["/", sendSnapshot],
   ["/json", sendJson],
+  ["/markdown", sendMarkdown],
   ["/sleep", sendSleepProbe],
   ["/stream", sendStreamProbe],
   ["/size", sendSizeProbe],
@@ -878,7 +912,9 @@ async function sendSnapshot(context: RouteContext): Promise<void> {
   }
 
   const snapshot = await collectSystemSnapshot(context.requestNumber);
-  const html = renderPage(buildSections(context.request.headers, snapshot), snapshot);
+  const sections = buildSections(context.request.headers, snapshot);
+  const isRedacted = isRedactedView(context.url);
+  const html = renderPage(isRedacted ? redactSections(sections) : sections, snapshot);
 
   context.response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
 }
@@ -892,9 +928,11 @@ async function sendSnapshot(context: RouteContext): Promise<void> {
  * @example
  * await sendJson({ request, response, url, requestNumber });
  */
-async function sendJson({ request, response, requestNumber }: RouteContext): Promise<void> {
+async function sendJson({ request, response, url, requestNumber }: RouteContext): Promise<void> {
   const snapshot = await collectSystemSnapshot(requestNumber);
-  const body = toJsonSnapshot(buildSections(request.headers, snapshot), snapshot);
+  const sections = buildSections(request.headers, snapshot);
+  const isRedacted = isRedactedView(url);
+  const body = toJsonSnapshot(isRedacted ? redactSections(sections) : sections, snapshot, { isRedacted });
 
   response.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(`${JSON.stringify(body, null, 2)}\n`);
 }
@@ -904,7 +942,14 @@ interface JsonSnapshot {
   /** Changes when a key gets a new name or a new meaning. */
   schemaVersion: number;
   collectedAt: string;
+  /** `true` if the secret values show as `[redacted]`. */
+  redacted: boolean;
   sections: Record<string, Record<string, JsonValue>>;
+}
+
+/** The options of `toJsonSnapshot`. */
+interface ToJsonSnapshotOptions {
+  isRedacted: boolean;
 }
 
 /**
@@ -912,13 +957,14 @@ interface JsonSnapshot {
  *
  * @param sections The sections of the page.
  * @param snapshot The system data for this request.
+ * @param options The view of the sections.
  * @returns The JSON snapshot.
  *
  * @example
- * const body = toJsonSnapshot(buildSections(request.headers, snapshot), snapshot);
+ * const body = toJsonSnapshot(buildSections(request.headers, snapshot), snapshot, { isRedacted: false });
  * body.sections.memory.total; // 17179869184
  */
-function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot): JsonSnapshot {
+function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot, { isRedacted }: ToJsonSnapshotOptions): JsonSnapshot {
   const entries = sections.map((section) => {
     const keys = toJsonKeys(section);
     const values = section.rows.map((row, index): [string, JsonValue] => [keys[index] ?? row.label, toJsonValue(row)]);
@@ -926,7 +972,7 @@ function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot): JsonSnap
     return [section.id, Object.fromEntries(values)];
   });
 
-  return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, sections: Object.fromEntries(entries) };
+  return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, redacted: isRedacted, sections: Object.fromEntries(entries) };
 }
 
 /**
@@ -987,6 +1033,186 @@ function toCamelCase(label: string): string {
   const words = label.split(/[^A-Za-z0-9]+/).filter(Boolean);
 
   return words.map((word, index) => (index === 0 ? word.toLowerCase() : `${word.charAt(0).toUpperCase()}${word.slice(1).toLowerCase()}`)).join("");
+}
+
+// Redacted view
+
+/**
+ * Examines if a request asks for the redacted view.
+ *
+ * @param url The request URL.
+ * @returns `true` if the query has `redact=1`.
+ *
+ * @example
+ * isRedactedView(new URL("http://localhost/?redact=1")); // true
+ */
+function isRedactedView(url: URL): boolean {
+  return url.searchParams.get("redact") === "1";
+}
+
+/**
+ * Replaces the secret values of the sections, for a view that a person can share.
+ * The function finds a secret by the name of its variable or header, and by the shape of the value in each section.
+ * It does not hide IP addresses, hostnames, or paths.
+ *
+ * @param sections The sections with all values.
+ * @returns New sections, where each secret value is `[redacted]`.
+ *
+ * @example
+ * const shared = redactSections(buildSections(request.headers, snapshot));
+ */
+function redactSections(sections: Section[]): Section[] {
+  return sections.map((section) => {
+    const hasSecretNames = SECTIONS_WITH_SECRET_NAMES.has(section.id);
+
+    return { ...section, rows: section.rows.map((row) => (hasSecretNames && isSecretName(row.label) ? { label: row.label, value: REDACTED } : redactRow(row))) };
+  });
+}
+
+/**
+ * Examines if the name of a variable or a header shows that its value is a secret.
+ *
+ * @param name The name, such as `DATABASE_PASSWORD`, `x-api-key`, or `sessionToken`.
+ * @returns `true` if one word of the name is in the list of secret words.
+ *
+ * @example
+ * isSecretName("STRIPE_SECRET_KEY"); // true
+ * isSecretName("GIT_AUTHOR_NAME"); // false, because "author" is a different word than "auth"
+ */
+function isSecretName(name: string): boolean {
+  // Split at each character that is not a letter or a digit, and between a small letter and a capital letter.
+  const words = name.split(/[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])/);
+
+  return words.some((word) => SECRET_NAME_WORDS.has(word.toLowerCase()));
+}
+
+/**
+ * Replaces each secret shape in the value of a row. The raw value for the JSON output gets the same change.
+ *
+ * @param row The row.
+ * @returns The row with no secret shape.
+ *
+ * @example
+ * redactRow({ label: "Arguments", value: "node app.ts --db postgres://user:example@db.example/app" }).value; // "node app.ts --db postgres://user:[redacted]@db.example/app"
+ */
+function redactRow(row: Row): Row {
+  const redacted: Row = { ...row, value: redactText(row.value) };
+
+  if (row.raw !== undefined) {
+    redacted.raw = redactJson(row.raw);
+  }
+
+  return redacted;
+}
+
+/**
+ * Replaces each secret shape in a JSON value. The function goes into each array and each object.
+ *
+ * @param value The JSON value.
+ * @returns The value with no secret shape.
+ *
+ * @example
+ * redactJson(["node", "postgres://user:example@db.example/app"]); // ["node", "postgres://user:[redacted]@db.example/app"]
+ */
+function redactJson(value: JsonValue): JsonValue {
+  if (typeof value === "string") {
+    return redactText(value);
+  }
+
+  if (Array.isArray(value)) {
+    return value.map(redactJson);
+  }
+
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactJson(entry)]));
+  }
+
+  return value;
+}
+
+/**
+ * Replaces each part of a text that has the shape of a secret: a known token format, a password in a URL, or long random text.
+ *
+ * @param text The text.
+ * @returns The text with `[redacted]` in place of each secret shape.
+ *
+ * @example
+ * redactText("Authorization: Bearer abcdefgh12345678"); // "Authorization: [redacted]"
+ */
+function redactText(text: string): string {
+  const withNoKnownShape = SECRET_SHAPES.reduce((result, shape) => result.replace(shape, REDACTED), text);
+
+  return withNoKnownShape.replace(LONG_TOKEN, (token) => (looksRandom(token) ? REDACTED : token));
+}
+
+/**
+ * Examines if a long token looks like random text. A word, a path part, or a number has only 1 or 2 of the 3 character classes.
+ *
+ * @param token A token of 32 characters or more with no space.
+ * @returns `true` if the token has a digit, a small letter, and a capital letter.
+ *
+ * @example
+ * looksRandom("Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZmdoaWprbG1ub3A"); // true
+ * looksRandom("node_modules-with-a-very-long-directory-name"); // false
+ */
+function looksRandom(token: string): boolean {
+  return /[0-9]/.test(token) && /[a-z]/.test(token) && /[A-Z]/.test(token);
+}
+
+/**
+ * Sends the redacted snapshot as Markdown, so that a person can paste it into an issue or a chat.
+ * This route gives the redacted view for each request, because its purpose is to share the text.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendMarkdown(context); // GET /markdown
+ */
+async function sendMarkdown({ request, response, requestNumber }: RouteContext): Promise<void> {
+  const snapshot = await collectSystemSnapshot(requestNumber);
+  const sections = redactSections(buildSections(request.headers, snapshot));
+
+  response.writeHead(200, { "content-type": "text/markdown; charset=utf-8" }).end(renderMarkdown(sections, snapshot));
+}
+
+/**
+ * Renders the sections as a Markdown document with one table for each section.
+ *
+ * @param sections The sections. The caller redacts them first.
+ * @param snapshot The system data for this request.
+ * @returns The Markdown text.
+ *
+ * @example
+ * const markdown = renderMarkdown(redactSections(sections), snapshot);
+ */
+function renderMarkdown(sections: Section[], snapshot: SystemSnapshot): string {
+  const intro = `# System dump\n\nCollected at ${snapshot.collectedAt} from instance ${instance.id}. Secret values show as ${REDACTED}.`;
+  const tables = sections.map((section) => {
+    const rows = section.rows.map((row) => `| ${toMarkdownCode(row.label)} | ${row.value && !row.isAbsent ? toMarkdownCode(row.value) : row.value || "Empty string"} |`);
+
+    return [`## ${section.title}`, "", `| ${section.keyLabel} | Value |`, "|---|---|", ...rows].join("\n");
+  });
+
+  return `${[intro, ...tables].join("\n\n")}\n`;
+}
+
+/**
+ * Formats a text as a Markdown code span in a table cell, so that Markdown reads no character of the text as syntax.
+ *
+ * @param text The text.
+ * @returns The code span. A text that has a backtick gets 2 backticks at each end.
+ *
+ * @example
+ * toMarkdownCode("a|b"); // "`a\\|b`"
+ */
+function toMarkdownCode(text: string): string {
+  // A table cell ends at a pipe and at a line break, also in a code span.
+  const cell = text.replaceAll("|", "\\|").replace(/\s*\n\s*/g, " ");
+  const fence = cell.includes("`") ? "``" : "`";
+  const space = cell.includes("`") ? " " : "";
+
+  return `${fence}${space}${cell}${space}${fence}`;
 }
 
 // Limit probes

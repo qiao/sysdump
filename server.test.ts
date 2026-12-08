@@ -292,6 +292,8 @@ describe("with a password in the environment", () => {
     { method: "GET", path: "/style.css" },
     { method: "GET", path: "/not-a-route" },
     { method: "GET", path: "/json" },
+    { method: "GET", path: "/markdown" },
+    { method: "GET", path: "/?redact=1" },
     { method: "GET", path: "/sleep?ms=1" },
     { method: "GET", path: "/stream?ms=0" },
     { method: "GET", path: "/size?bytes=1" },
@@ -459,6 +461,82 @@ describe("the JSON output", () => {
     assert.ok(token.length > 0);
     assert.ok(!response.body.includes(PASSWORD));
     assert.ok(!response.body.includes(token));
+  });
+});
+
+describe("the redacted view", () => {
+  // Each value is an example with the shape of a secret. The test builds the token from parts, so that the source has no text with a token format.
+  const jwt = ["eyJ", "a".repeat(12), ".", "b".repeat(12), ".", "c".repeat(12)].join("");
+  const secrets = {
+    byName: "marker-secret-by-name",
+    urlPassword: "marker-url-password",
+    bearer: "marker-bearer-0123456789",
+    cookie: "marker-cookie-value",
+    jwt,
+    hex: "0123456789abcdef".repeat(2),
+  };
+  const plain = { env: "marker-plain-env", header: "marker-plain-header", host: "db.example" };
+  const headers = { authorization: `Bearer ${secrets.bearer}`, "x-plain": plain.header };
+
+  let server: TestServer;
+  let cookie: string;
+
+  before(async () => {
+    const env = {
+      SYSDUMP_PASSWORD: PASSWORD,
+      EXAMPLE_API_TOKEN: secrets.byName,
+      EXAMPLE_DATABASE_URL: `postgres://user:${secrets.urlPassword}@${plain.host}/app`,
+      EXAMPLE_SHAPES: `first ${secrets.jwt} then ${secrets.hex}`,
+      EXAMPLE_PLAIN: plain.env,
+      GIT_AUTHOR_NAME: plain.env,
+    };
+
+    server = await startServer({ env });
+    cookie = `theme=${secrets.cookie}; ${await openSession(server)}`;
+  });
+
+  after(() => server.child.kill());
+
+  const redactedRoutes = ["/?redact=1", "/json?redact=1", "/markdown"];
+
+  redactedRoutes.forEach((path) => {
+    test(`${path} hides the secret values and keeps the other values`, async () => {
+      const response = await send(server, { path, headers: { ...headers, cookie } });
+
+      assert.equal(response.status, 200);
+      assert.equal(response.headers["cache-control"], "no-store");
+      Object.values(secrets).forEach((secret) => assert.ok(!response.body.includes(secret)));
+      Object.values(plain).forEach((value) => assert.ok(response.body.includes(value)));
+      assert.ok(response.body.includes("EXAMPLE_API_TOKEN"));
+    });
+  });
+
+  test("the default view and the default JSON output show all values", async () => {
+    const [page, json] = await Promise.all(["/", "/json"].map((path) => send(server, { path, headers: { ...headers, cookie } })));
+
+    [page, json].forEach((response) => {
+      [secrets.byName, secrets.urlPassword, secrets.bearer, secrets.cookie, secrets.jwt, secrets.hex].forEach((secret) => assert.ok(response!.body.includes(secret)));
+    });
+    assert.equal(JSON.parse(json!.body).redacted, false);
+  });
+
+  test("the redacted JSON output says that it is redacted and keeps the keys", async () => {
+    const [full, redacted] = await Promise.all(["/json", "/json?redact=1"].map(async (path) => JSON.parse((await send(server, { path, headers: { ...headers, cookie } })).body)));
+
+    assert.equal(redacted.redacted, true);
+    assert.deepEqual(Object.keys(redacted.sections.env), Object.keys(full.sections.env));
+    assert.equal(redacted.sections.env.GIT_AUTHOR_NAME, plain.env);
+    assert.notEqual(redacted.sections.env.EXAMPLE_API_TOKEN, secrets.byName);
+    assert.equal(typeof redacted.sections.memory.total, "number");
+  });
+
+  test("/markdown is a Markdown document with one table for each section", async () => {
+    const response = await send(server, { path: "/markdown", headers: { cookie } });
+
+    assert.ok(String(response.headers["content-type"]).startsWith("text/markdown"));
+    assert.ok(response.body.startsWith("# "));
+    assert.ok(response.body.includes("\n## Environment\n"));
+    assert.ok(response.body.includes("|---|---|"));
   });
 });
 
