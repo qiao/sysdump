@@ -21,6 +21,7 @@ import {
 } from "./src/config.ts";
 import { escapeHtml, formatBytes, formatCount, formatDuration } from "./src/format.ts";
 import { takeSlot, type WindowCounter } from "./src/rate-limit.ts";
+import { hasSafeTransport, hasSession, hideSessionCookie, loadCredentials, sendSignInPage, signIn, type SignInStyles } from "./src/sign-in.ts";
 import { sendJson, sendText, type JsonValue, type Route, type RouteContext } from "./src/respond.ts";
 
 // The redacted view hides the value of a variable or a header whose name has one of these words.
@@ -56,13 +57,8 @@ const SECRET_SHAPES = [
 // Text of 32 characters or more with no space and no slash. `looksRandom` then examines if the text looks random.
 const LONG_TOKEN = /[A-Za-z0-9+_=-]{32,}/g;
 
-// Separates the keys of sysdump from other uses of the same password.
-const KEY_SALT = "sysdump-v1";
-
 // Increase this number when a key of the JSON output gets a new name or a new meaning.
 const JSON_SCHEMA_VERSION = 1;
-
-const SESSION_COOKIE = "sysdump_session";
 
 // The size probe sends this buffer of zero bytes again and again.
 const FILLER = Buffer.alloc(64 * 1024);
@@ -130,11 +126,6 @@ const PLATFORMS: Platform[] = [
 // The region variables that more than one platform uses.
 const REGION_VARIABLES = ["AWS_REGION", "AWS_DEFAULT_REGION"];
 
-const INCORRECT_MESSAGE = "The password is incorrect.";
-const LOCKED_MESSAGE = "Too many attempts. Try again in 1 minute.";
-
-const LOCAL_HOSTNAMES: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
 // Each response gets these headers, so that no cache keeps a response and no other site can put the page in a frame.
 const SECURITY_HEADERS = {
   "cache-control": "no-store",
@@ -191,9 +182,6 @@ const instance = {
   requestCount: 0,
 };
 
-// The count of the sign-in attempts in the current window.
-const attempts: WindowCounter = { count: 0, windowStart: 0 };
-
 // The count of the probes in the current window, and the count of the probes that run now.
 const probes = { count: 0, windowStart: 0, active: 0 };
 
@@ -222,13 +210,13 @@ const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (r
   }
 
   if (request.method === "POST" && path === SIGN_IN_PATH) {
-    await signIn(request, response);
+    await signIn(request, response, { credentials, styles: assets.signIn });
     return;
   }
 
   // Each other route and method needs a session, so that a client with no session learns nothing about the routes.
-  if (!hasSession(request.headers.cookie, Date.now())) {
-    sendSignInPage(response, { status: 401 });
+  if (!hasSession(request, credentials)) {
+    sendSignInPage(response, assets.signIn, { status: 401 });
     return;
   }
 
@@ -267,401 +255,6 @@ const stop = () => server.close(() => process.exit(0));
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
 
-// Password protection
-
-/** The keys that the server derives from the password. The server does not keep the password. */
-interface Credentials {
-  /** The server compares this key with the key of each sign-in attempt. */
-  verifier: Buffer;
-  /** Signs the session cookie. A new password gives a new key, so the old sessions stop. */
-  sessionKey: Buffer;
-}
-
-/** The options of `sendSignInPage`. */
-interface SendSignInPageOptions {
-  status: number;
-  message?: string;
-}
-
-/**
- * Reads the password from the `--password` flag or from `SYSDUMP_PASSWORD`. The flag wins.
- * Makes a random password and prints it one time if the two are not set.
- * Stops the process if the arguments are not correct or the password is too short.
- *
- * @returns The keys that the server derives from the password.
- *
- * @example
- * const credentials = loadCredentials();
- */
-function loadCredentials(): Credentials {
-  const configured = readPasswordFlag() ?? process.env[PASSWORD_ENV];
-
-  if (configured === undefined) {
-    const generated = randomBytes(24).toString("base64url");
-
-    console.error(`No password is set, so sysdump made this password:\n\n  ${generated}\n`);
-    console.error(`Each start and each instance makes a different password. Set ${PASSWORD_ENV} on a platform that keeps logs or runs more than one instance.`);
-
-    return deriveCredentials(generated);
-  }
-
-  if (configured.length < MIN_PASSWORD_LENGTH) {
-    console.error(`The password must have ${MIN_PASSWORD_LENGTH} characters or more.`);
-    process.exit(1);
-  }
-
-  hidePassword(configured);
-
-  return deriveCredentials(configured);
-}
-
-/**
- * Reads the value of the `--password` flag. Stops the process if the arguments are not correct.
- * The error message of `parseArgs` can contain a part of the password, so this function prints a fixed message.
- *
- * @returns The flag value, or `undefined` if the flag is not set.
- *
- * @example
- * const password = readPasswordFlag(); // "node server.ts --password example" gives "example"
- */
-function readPasswordFlag(): string | undefined {
-  try {
-    return parseArgs({ options: { password: { type: "string" } } }).values.password;
-  } catch {
-    console.error("The arguments are not correct. Usage: node server.ts [--password <password>]");
-    process.exit(1);
-  }
-}
-
-/**
- * Replaces the password in the environment and in the arguments of this process, because the page shows them.
- * Other tools can copy the arguments into the environment, so this function examines each value.
- *
- * @param password The configured password.
- * @returns Nothing.
- *
- * @example
- * hidePassword("example-password"); // process.argv now holds "--password", "[redacted]"
- */
-function hidePassword(password: string): void {
-  if (process.env[PASSWORD_ENV] !== undefined) {
-    process.env[PASSWORD_ENV] = REDACTED;
-  }
-
-  Object.entries(process.env).forEach(([name, value]) => {
-    if (value?.includes(password)) {
-      process.env[name] = value.replaceAll(password, REDACTED);
-    }
-  });
-
-  [process.argv, process.execArgv].forEach((list) => {
-    list.forEach((argument, index) => {
-      list[index] = argument.replaceAll(password, REDACTED);
-    });
-  });
-}
-
-/**
- * Derives the keys from a password with scrypt, so that a guess costs much CPU time and memory.
- *
- * @param password The password.
- * @returns The key for the password check and the key for the session cookie.
- *
- * @example
- * const { verifier } = deriveCredentials("example-password");
- */
-function deriveCredentials(password: string): Credentials {
-  const key = scryptSync(password, KEY_SALT, 64);
-
-  return { verifier: key.subarray(0, 32), sessionKey: key.subarray(32) };
-}
-
-/**
- * Handles the sign-in form. Sets the session cookie and sends the client to the page if the password is correct.
- *
- * @param request The POST request of the sign-in form.
- * @param response The response.
- * @returns A promise that resolves after the response ends.
- *
- * @example
- * await signIn(request, response);
- */
-async function signIn(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  // If a browser says that a different site sent the form, refuse the request, because
-  // a different site must not use the browser of a user to try passwords.
-  const fetchSite = request.headers["sec-fetch-site"];
-  const isFromOtherSite = fetchSite !== undefined && fetchSite !== "same-origin";
-
-  if (isFromOtherSite) {
-    sendText(response, 403, "Forbidden");
-    return;
-  }
-
-  // If the `Content-Length` header gives a size above the limit, refuse the request before the server reads the body,
-  // because the body is too large. A chunked body from a proxy has no `Content-Length` header, so `readBody` counts the bytes.
-  const declaresLargeBody = Number(request.headers["content-length"]) > MAX_SIGN_IN_BODY_BYTES;
-
-  // If the client stops before the end of the body, the read fails. Use no body then, because a failed read must not stop the process.
-  const body = declaresLargeBody ? undefined : await readBody(request, MAX_SIGN_IN_BODY_BYTES).catch(() => undefined);
-
-  if (body === undefined) {
-    // Destroy the request after the response, so that the server reads no more of the body.
-    response.writeHead(413, { "content-type": "text/plain", connection: "close" }).end("The request is too large\n", () => request.destroy());
-    return;
-  }
-
-  const now = Date.now();
-
-  if (!takeAttempt(now)) {
-    response.setHeader("retry-after", Math.ceil((attempts.windowStart + ATTEMPT_WINDOW_MS - now) / 1000));
-    sendSignInPage(response, { status: 429, message: LOCKED_MESSAGE });
-    return;
-  }
-
-  const password = new URLSearchParams(body).get("password") ?? "";
-
-  if (!isCorrectPassword(password)) {
-    sendSignInPage(response, { status: 401, message: INCORRECT_MESSAGE });
-    return;
-  }
-
-  response.writeHead(303, { location: "/", "set-cookie": createSessionCookie(request, now) }).end();
-}
-
-/**
- * Reads the body of a request, and stops when the body is larger than the limit.
- *
- * @param request The request.
- * @param maxBytes The largest permitted body size in bytes.
- * @returns The body as text, or `undefined` if the body is larger than the limit.
- *
- * @example
- * const body = await readBody(request, 4096);
- */
-async function readBody(request: IncomingMessage, maxBytes: number): Promise<string | undefined> {
-  // Keep the request open when the loop stops early, so that the caller can send a response.
-  const incoming: AsyncIterable<Buffer> = request.iterator({ destroyOnReturn: false });
-  const chunks: Buffer[] = [];
-  let size = 0;
-
-  for await (const chunk of incoming) {
-    size += chunk.length;
-
-    if (size > maxBytes) {
-      return undefined;
-    }
-
-    chunks.push(chunk);
-  }
-
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-/**
- * Counts one sign-in attempt. The count includes correct passwords and comes before the password check,
- * so that many requests at the same time cannot get more checks than the limit.
- *
- * @param now The current time in milliseconds.
- * @returns `true` if the attempt is in the limit of the current window.
- *
- * @example
- * if (!takeAttempt(Date.now())) {
- *   // Send status 429.
- * }
- */
-function takeAttempt(now: number): boolean {
-  return takeSlot(attempts, MAX_ATTEMPTS, ATTEMPT_WINDOW_MS, now);
-}
-
-/**
- * Compares a password with the configured password in constant time.
- *
- * @param password The password from the sign-in form.
- * @returns `true` if the password is correct.
- *
- * @example
- * isCorrectPassword("a wrong password"); // false
- */
-function isCorrectPassword(password: string): boolean {
-  return timingSafeEqual(deriveCredentials(password).verifier, credentials.verifier);
-}
-
-/**
- * Signs the expiry time of a session with the session key.
- *
- * @param expiresAt The expiry time in milliseconds, as the cookie holds it.
- * @returns The signature in base64url.
- *
- * @example
- * const signature = signSession("1765152000000");
- */
-function signSession(expiresAt: string): string {
-  return createHmac("sha256", credentials.sessionKey).update(expiresAt).digest("base64url");
-}
-
-/**
- * Builds the `Set-Cookie` value for a new session. JavaScript cannot read the cookie, and a different site cannot send it.
- *
- * @param request The sign-in request.
- * @param now The current time in milliseconds.
- * @returns The `Set-Cookie` header value.
- *
- * @example
- * response.setHeader("set-cookie", createSessionCookie(request, Date.now()));
- */
-function createSessionCookie(request: IncomingMessage, now: number): string {
-  const expiresAt = String(now + SESSION_SECONDS * 1000);
-  const attributes = [`${SESSION_COOKIE}=${expiresAt}.${signSession(expiresAt)}`, "HttpOnly", "SameSite=Strict", "Path=/", `Max-Age=${SESSION_SECONDS}`];
-
-  // Safari refuses a Secure cookie on http://localhost, so only an HTTPS request gets the Secure attribute.
-  if (getForwardedProto(request) === "https") {
-    attributes.push("Secure");
-  }
-
-  return attributes.join("; ");
-}
-
-/**
- * Examines the session cookie of a request.
- *
- * @param cookieHeader The `Cookie` request header.
- * @param now The current time in milliseconds.
- * @returns `true` if the cookie has a correct signature and the session has not expired.
- *
- * @example
- * hasSession("sysdump_session=1765152000000.c2lnbmF0dXJl", Date.now()); // false
- */
-function hasSession(cookieHeader: string | undefined, now: number): boolean {
-  if (!cookieHeader) {
-    return false;
-  }
-
-  const prefix = `${SESSION_COOKIE}=`;
-  const cookie = cookieHeader.split(";").map((part) => part.trim()).find((part) => part.startsWith(prefix));
-
-  if (!cookie) {
-    return false;
-  }
-
-  const [expiresAt = "", signature = ""] = cookie.slice(prefix.length).split(".");
-  const given = Buffer.from(signature);
-  const expected = Buffer.from(signSession(expiresAt));
-  const hasCorrectSignature = given.length === expected.length && timingSafeEqual(given, expected);
-
-  return hasCorrectSignature && Number(expiresAt) > now;
-}
-
-/**
- * Replaces the session cookie in a header value, because a screenshot of the page must not give a session to its reader.
- *
- * @param value A request header value.
- * @returns The value with no session token.
- *
- * @example
- * hideSessionCookie("theme=dark; sysdump_session=1765152000000.c2ln"); // "theme=dark; sysdump_session=[redacted]"
- */
-function hideSessionCookie(value: string): string {
-  return value.replace(new RegExp(`${SESSION_COOKIE}=[^;]*`, "g"), `${SESSION_COOKIE}=${REDACTED}`);
-}
-
-/**
- * Returns the protocol that the client used, as the proxy in front of the server reports it.
- *
- * @param request The request.
- * @returns `https`, `http`, or an empty string if no proxy set the `x-forwarded-proto` header.
- *
- * @example
- * getForwardedProto(request); // "https" on a platform that ends TLS at its proxy
- */
-function getForwardedProto(request: IncomingMessage): string {
-  const [first = ""] = String(request.headers["x-forwarded-proto"] ?? "").split(",");
-
-  return first.trim().toLowerCase();
-}
-
-/**
- * Examines if a request can carry the password. HTTPS is safe. Plain HTTP is safe only on the local computer.
- *
- * @param request The request.
- * @returns `true` if the request came through HTTPS, came to a localhost name, or `SYSDUMP_ALLOW_HTTP` is `1`.
- *
- * @example
- * if (!hasSafeTransport(request)) {
- *   // Send status 403.
- * }
- */
-function hasSafeTransport(request: IncomingMessage): boolean {
-  if (ALLOWS_HTTP) {
-    return true;
-  }
-
-  const forwardedProto = getForwardedProto(request);
-
-  if (forwardedProto) {
-    return forwardedProto === "https";
-  }
-
-  const hostUrl = `http://${request.headers.host}`;
-
-  return URL.canParse(hostUrl) && LOCAL_HOSTNAMES.has(new URL(hostUrl).hostname);
-}
-
-/**
- * Sends the sign-in page. The page holds no data about the host.
- *
- * @param response The response.
- * @param options The status code, and the error message if the last attempt failed.
- * @returns Nothing.
- *
- * @example
- * sendSignInPage(response, { status: 401 });
- */
-function sendSignInPage(response: ServerResponse, { status, message }: SendSignInPageOptions): void {
-  const headers = { "content-type": "text/html; charset=utf-8", "content-security-policy": assets.signIn.csp };
-
-  response.writeHead(status, headers).end(renderSignInPage(message));
-}
-
-/**
- * Renders the sign-in page. The error line is always in the page, so the form has the same position with and without a message.
- *
- * @param message The error message, or `undefined` for the first view.
- * @returns The HTML document.
- *
- * @example
- * const html = renderSignInPage("The password is incorrect.");
- */
-function renderSignInPage(message?: string): string {
-  const invalid = message ? ` aria-invalid="true"` : "";
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow">
-<meta name="color-scheme" content="light dark">
-<title>Sign in</title>
-${assets.signIn.head}
-</head>
-<body class="vbg-report">
-<main class="vbg-custom-sign-in">
-<form method="post" action="${SIGN_IN_PATH}" class="vbg-custom-sign-in-form">
-<h1 class="vbg-heading-24">Sign in</h1>
-<input type="text" name="username" autocomplete="username" value="sysdump" hidden>
-<div class="vbg-field">
-<label class="vbg-label" for="password">Password</label>
-<input id="password" name="password" type="password" autocomplete="current-password" required autofocus aria-describedby="sign-in-error"${invalid}>
-<div class="vbg-custom-sign-in-status"><p id="sign-in-error" class="vbg-error" role="alert">${escapeHtml(message ?? "")}</p></div>
-</div>
-<button class="vbg-button" type="submit" data-variant="primary">Sign in</button>
-</form>
-</main>
-</body>
-</html>
-`;
-}
-
 // Styles and fonts
 
 /**
@@ -685,13 +278,7 @@ interface Asset {
 interface Assets {
   head: string;
   files: Map<string, Asset>;
-  signIn: SignInAssets;
-}
-
-/** The styles of the sign-in page. The page cannot use `files`, because each file needs a session. */
-interface SignInAssets {
-  head: string;
-  csp: string;
+  signIn: SignInStyles;
 }
 
 /**
@@ -1455,7 +1042,7 @@ function getUpgradeRefusal(request: IncomingMessage): number | undefined {
     return 403;
   }
 
-  if (!hasSession(request.headers.cookie, Date.now())) {
+  if (!hasSession(request, credentials)) {
     return 401;
   }
 
