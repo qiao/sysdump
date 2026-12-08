@@ -1911,7 +1911,7 @@ function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot, { isRedac
     return [section.id, Object.fromEntries(values)];
   });
 
-  const summary = Object.assign({}, ...buildSummary(snapshot).map((item) => item.facts));
+  const summary = Object.assign({}, ...buildSummary(snapshot, { isRedacted }).map((item) => item.facts));
   const probes = { outbound: "/network", clock: "/clock" };
 
   return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, redacted: isRedacted, summary, probes, sections: Object.fromEntries(entries) };
@@ -3047,17 +3047,23 @@ function detectPlatform(): { name?: string; variable?: string; region?: string; 
   return { name: platform?.name, variable: platform?.variable, region, regionVariable };
 }
 
+/** The options of `buildSummary`. */
+interface BuildSummaryOptions {
+  isRedacted: boolean;
+}
+
 /**
  * Builds the summary: the 8 facts that a reader looks for first. Each fact links to the row with the full value.
  * The egress address has no value until the reader runs the outbound probe, because the page sends no request to a different host by itself.
  *
  * @param snapshot The system data for this request.
+ * @param options The view of the summary.
  * @returns The items of the summary.
  *
  * @example
- * buildSummary(snapshot)[2]; // { label: "Memory", facts: { usableMemory: 536870912 }, value: "512.00 MiB", detail: "Memory limit. Host: 2.00 GiB", href: "#memory-Memory-limit" }
+ * buildSummary(snapshot, { isRedacted: false })[2]; // { label: "Memory", facts: { usableMemory: 536870912 }, value: "512.00 MiB", detail: "Memory limit. Host: 2.00 GiB", href: "#memory-Memory-limit" }
  */
-function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
+function buildSummary(snapshot: SystemSnapshot, { isRedacted }: BuildSummaryOptions): SummaryItem[] {
   const platform = detectPlatform();
   const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
   const osVersion = findRow(snapshot.os, ["ProductVersion"]);
@@ -3069,7 +3075,7 @@ function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
   const startType = snapshot.instance.find((row) => row.label === "Start type");
   const requestCount = snapshot.instance.find((row) => row.label === "Request count");
 
-  return [
+  const items: SummaryItem[] = [
     { label: "Platform", facts: { platform: platform.name ?? null }, value: platform.name ?? "Not detected", detail: platform.variable ? `From the variable ${platform.variable}` : "No known platform variable is set", href: platform.variable ? `#env-${platform.variable}` : "#env" },
     { label: "Region", facts: { region: platform.region ?? null }, value: platform.region ?? "Not available", detail: platform.regionVariable ? `From the variable ${platform.regionVariable}` : "No region variable is set", href: platform.regionVariable ? `#env-${platform.regionVariable}` : "#env" },
     { label: "Memory", facts: { usableMemory: memoryLimit ?? snapshot.memoryTotal }, value: formatBytes(memoryLimit ?? snapshot.memoryTotal), detail: memoryLimit === undefined ? "Total of the host, no limit" : `Memory limit. Host: ${formatBytes(snapshot.memoryTotal)}`, href: memoryLimit === undefined ? "#memory-Total" : "#memory-Memory-limit" },
@@ -3079,6 +3085,23 @@ function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
     { label: "Node.js", facts: { node: process.versions.node }, value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, href: "#runtime-Node.js-version" },
     { label: "OS", facts: { os: osLabel }, value: osLabel, detail: `${os.type()} ${os.release()}`, href: "#os" },
   ];
+
+  return isRedacted ? items.map(redactSummaryItem) : items;
+}
+
+/**
+ * Replaces each secret shape in a summary item, because the summary copies values from the environment, such as the region.
+ *
+ * @param item The summary item.
+ * @returns The item with no secret shape in its texts and its machine values.
+ *
+ * @example
+ * redactSummaryItem({ label: "Region", value: "0123456789abcdef0123456789abcdef", detail: "", facts: {}, href: "#env" }).value; // "[redacted]"
+ */
+function redactSummaryItem(item: SummaryItem): SummaryItem {
+  const facts = Object.fromEntries(Object.entries(item.facts).map(([key, value]) => [key, redactJson(value)]));
+
+  return { ...item, value: redactText(item.value), detail: redactText(item.detail), facts };
 }
 
 /**
@@ -3107,7 +3130,7 @@ function renderPage(sections: Section[], snapshot: SystemSnapshot, view: PageVie
   // The probes are not rows, so the filter shows no probe.
   const probesNav = `<li><a href="#${PROBES_SECTION_ID}" data-nav="${PROBES_SECTION_ID}" data-empty="${Boolean(query)}"><span>Limit probes</span><span class="vbg-custom-nav-count" data-nav-count data-total="${LIMIT_PROBE_COUNT}">${query ? 0 : LIMIT_PROBE_COUNT}</span></a></li>`;
 
-  const summary = buildSummary(snapshot).map(
+  const summary = buildSummary(snapshot, { isRedacted: view.isRedacted }).map(
     (item) => `<div class="vbg-custom-summary-item">
 <dt>${escapeHtml(item.label)}</dt>
 <dd class="vbg-custom-summary-value vbg-custom-fit" title="${escapeHtml(item.value)}"${item.probe ? ` data-probe-summary="${item.probe}"` : ""}><a href="${escapeHtml(item.href)}">${escapeHtml(item.value)}</a></dd>

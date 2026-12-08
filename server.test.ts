@@ -542,6 +542,8 @@ describe("the redacted view", () => {
       EXAMPLE_SHAPES: `first ${secrets.jwt} then ${secrets.hex}`,
       EXAMPLE_PLAIN: plain.env,
       GIT_AUTHOR_NAME: plain.env,
+      // The summary shows the value of this variable as the region.
+      AWS_REGION: secrets.hex,
     };
 
     server = await startServer({ env });
@@ -577,6 +579,8 @@ describe("the redacted view", () => {
     const [full, redacted] = await Promise.all(["/json", "/json?redact=1"].map(async (path) => JSON.parse((await send(server, { path, headers: { ...headers, cookie } })).body)));
 
     assert.equal(redacted.redacted, true);
+    assert.equal(full.summary.region, secrets.hex);
+    assert.notEqual(redacted.summary.region, secrets.hex);
     assert.deepEqual(Object.keys(redacted.sections.env), Object.keys(full.sections.env));
     assert.equal(redacted.sections.env.GIT_AUTHOR_NAME, plain.env);
     assert.notEqual(redacted.sections.env.EXAMPLE_API_TOKEN, secrets.byName);
