@@ -3,6 +3,9 @@ import { constants } from "node:fs";
 import { access, readFile, rm, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
+import { type Duplex, Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { parseArgs } from "node:util";
@@ -41,6 +44,43 @@ const MAX_SIGN_IN_BODY_BYTES = 4096;
 // One process accepts this many sign-in attempts from all clients in each window.
 const MAX_ATTEMPTS = 10;
 const ATTEMPT_WINDOW_MS = 60_000;
+
+// One process accepts this many probe requests from all clients in each window, because each probe uses time, memory, or bandwidth of the host.
+const MAX_PROBES = 30;
+const PROBE_WINDOW_MS = 60_000;
+
+// One process runs this many probes at the same time, so that long probes cannot hold many connections.
+const MAX_ACTIVE_PROBES = 4;
+
+// 900 s is the longest request that the common platforms permit, so a longer sleep finds no new limit.
+const MAX_SLEEP_MS = 900_000;
+const MAX_STREAM_MS = 900_000;
+const MIN_STREAM_INTERVAL_MS = 100;
+const MAX_STREAM_INTERVAL_MS = 60_000;
+
+// 64 MiB is above the response limits of the common platforms, and one request cannot use more bandwidth than that.
+const MAX_SIZE_BYTES = 64 * 1024 * 1024;
+
+// The size probe sends this buffer of zero bytes again and again.
+const FILLER = Buffer.alloc(64 * 1024);
+
+const WEBSOCKET_PATH = "/ws";
+
+// RFC 6455 gives this fixed text for the handshake.
+const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WEBSOCKET_OPCODE_TEXT = 0x1;
+const WEBSOCKET_OPCODE_CLOSE = 0x8;
+const WEBSOCKET_OPCODE_PING = 0x9;
+const WEBSOCKET_OPCODE_PONG = 0xa;
+const WEBSOCKET_CLOSE_NORMAL = 1000;
+const WEBSOCKET_CLOSE_PROTOCOL = 1002;
+const WEBSOCKET_CLOSE_POLICY = 1008;
+const WEBSOCKET_CLOSE_TOO_LARGE = 1009;
+
+// A frame with a longer payload needs the extended length field of RFC 6455.
+const MAX_WEBSOCKET_PAYLOAD_BYTES = 125;
+const MAX_WEBSOCKET_MESSAGES = 100;
+const MAX_WEBSOCKET_MS = 30_000;
 
 const INCORRECT_MESSAGE = "The password is incorrect.";
 const LOCKED_MESSAGE = "Too many attempts. Try again in 1 minute.";
@@ -199,6 +239,9 @@ type Route = (context: RouteContext) => Promise<void> | void;
 const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
   ["/", sendSnapshot],
   ["/json", sendJson],
+  ["/sleep", sendSleepProbe],
+  ["/stream", sendStreamProbe],
+  ["/size", sendSizeProbe],
 ]);
 
 // Reads the password before the server takes requests, and removes it from the data that the page shows.
@@ -214,7 +257,10 @@ const instance = {
 };
 
 // The count of the sign-in attempts in the current window.
-const attempts = { count: 0, windowStart: 0 };
+const attempts: WindowCounter = { count: 0, windowStart: 0 };
+
+// The count of the probes in the current window, and the count of the probes that run now.
+const probes = { count: 0, windowStart: 0, active: 0 };
 
 // Downloads the styles before the server takes requests. These constants must come first, because the top-level await runs at this line.
 const assets = await loadAssets();
@@ -269,6 +315,8 @@ const server = createServer(async (request, response) => {
     response.writeHead(500, { "content-type": "text/plain" }).end("Cannot collect the system data\n");
   }
 });
+
+server.on("upgrade", upgradeToWebSocket);
 
 server.listen(port, host, () => {
   instance.listeningAt = Date.now();
@@ -449,16 +497,38 @@ async function signIn(request: IncomingMessage, response: ServerResponse): Promi
  * }
  */
 function takeAttempt(now: number): boolean {
-  const isNewWindow = now - attempts.windowStart >= ATTEMPT_WINDOW_MS;
+  return takeSlot(attempts, MAX_ATTEMPTS, ATTEMPT_WINDOW_MS, now);
+}
+
+/** The count of the events in the current time window of a rate limit. */
+interface WindowCounter {
+  count: number;
+  windowStart: number;
+}
+
+/**
+ * Counts one event against a rate limit. A new window starts when the current window is older than its length.
+ *
+ * @param counter The counter of the limit. The function changes it.
+ * @param max The count of events that one window permits.
+ * @param windowMs The length of a window in milliseconds.
+ * @param now The current time in milliseconds.
+ * @returns `true` if the event is in the limit of the current window.
+ *
+ * @example
+ * takeSlot(probes, 30, 60_000, Date.now()); // true for the first 30 calls in one minute
+ */
+function takeSlot(counter: WindowCounter, max: number, windowMs: number, now: number): boolean {
+  const isNewWindow = now - counter.windowStart >= windowMs;
 
   if (isNewWindow) {
-    attempts.windowStart = now;
-    attempts.count = 0;
+    counter.windowStart = now;
+    counter.count = 0;
   }
 
-  attempts.count += 1;
+  counter.count += 1;
 
-  return attempts.count <= MAX_ATTEMPTS;
+  return counter.count <= max;
 }
 
 /**
@@ -896,6 +966,418 @@ function toCamelCase(label: string): string {
   const words = label.split(/[^A-Za-z0-9]+/).filter(Boolean);
 
   return words.map((word, index) => (index === 0 ? word.toLowerCase() : `${word.charAt(0).toUpperCase()}${word.slice(1).toLowerCase()}`)).join("");
+}
+
+// Limit probes
+
+/** The limits of an integer query parameter. */
+interface IntegerParameter {
+  name: string;
+  fallback: number;
+  min: number;
+  max: number;
+}
+
+/**
+ * Sends a JSON body.
+ *
+ * @param response The response.
+ * @param status The status code.
+ * @param body The value to send.
+ * @returns Nothing.
+ *
+ * @example
+ * sendJsonBody(response, 200, { sleptMs: 1000 });
+ */
+function sendJsonBody(response: ServerResponse, status: number, body: JsonValue): void {
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8" }).end(`${JSON.stringify(body, null, 2)}\n`);
+}
+
+/**
+ * Reads an integer query parameter. If the value is not an integer in the limits, the function sends status 400.
+ * The function does not change a value to make it fit, because a probe result for a different value than the request is misleading.
+ *
+ * @param context The request, the response, and the URL.
+ * @param parameter The name, the default, and the limits of the parameter.
+ * @returns The value, or `undefined` if the function sent status 400.
+ *
+ * @example
+ * const ms = readIntegerParameter(context, { name: "ms", fallback: 1000, min: 0, max: 900_000 });
+ */
+function readIntegerParameter({ response, url }: RouteContext, { name, fallback, min, max }: IntegerParameter): number | undefined {
+  const text = url.searchParams.get(name);
+  const value = text === null ? fallback : Number(text);
+  const isValid = Number.isInteger(value) && value >= min && value <= max;
+
+  if (!isValid) {
+    sendJsonBody(response, 400, { error: "invalid_parameter", parameter: name, min, max });
+    return undefined;
+  }
+
+  return value;
+}
+
+/**
+ * Counts one probe against the rate limit and against the limit of probes at the same time.
+ * If a limit is full, the function sends status 429.
+ *
+ * @param response The response of the probe request.
+ * @returns `true` if the probe can run.
+ *
+ * @example
+ * if (!startProbe(response)) {
+ *   return;
+ * }
+ */
+function startProbe(response: ServerResponse): boolean {
+  const now = Date.now();
+  const retryAfterSeconds = takeProbeSlot(now);
+
+  if (retryAfterSeconds !== undefined) {
+    response.setHeader("retry-after", retryAfterSeconds);
+    sendJsonBody(response, 429, { error: "rate_limited", retryAfterSeconds, maxProbesPerMinute: MAX_PROBES, maxActiveProbes: MAX_ACTIVE_PROBES });
+    return false;
+  }
+
+  response.once("close", endProbe);
+
+  return true;
+}
+
+/**
+ * Takes one slot of the probe limits.
+ *
+ * @param now The current time in milliseconds.
+ * @returns `undefined` if the probe can run, or the seconds to wait before the next attempt.
+ *
+ * @example
+ * const retryAfterSeconds = takeProbeSlot(Date.now()); // undefined
+ */
+function takeProbeSlot(now: number): number | undefined {
+  if (probes.active >= MAX_ACTIVE_PROBES) {
+    return 1;
+  }
+
+  if (!takeSlot(probes, MAX_PROBES, PROBE_WINDOW_MS, now)) {
+    return Math.ceil((probes.windowStart + PROBE_WINDOW_MS - now) / 1000);
+  }
+
+  probes.active += 1;
+
+  return undefined;
+}
+
+/**
+ * Releases the slot of a probe that ended.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * response.once("close", endProbe);
+ */
+function endProbe(): void {
+  probes.active -= 1;
+}
+
+/**
+ * Waits for the requested time, then sends the response. The probe finds the maximum duration that the platform permits for one request.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendSleepProbe(context); // GET /sleep?ms=30000
+ */
+async function sendSleepProbe(context: RouteContext): Promise<void> {
+  const requestedMs = readIntegerParameter(context, { name: "ms", fallback: 1000, min: 0, max: MAX_SLEEP_MS });
+
+  if (requestedMs === undefined || !startProbe(context.response)) {
+    return;
+  }
+
+  const start = performance.now();
+  const isComplete = await waitFor(requestedMs, context.response);
+
+  if (isComplete) {
+    sendJsonBody(context.response, 200, { requestedMs, sleptMs: Math.round(performance.now() - start), maxMs: MAX_SLEEP_MS });
+  }
+}
+
+/**
+ * Waits for a time, but stops when the client closes the connection, so that a closed request holds no timer.
+ *
+ * @param ms The time to wait in milliseconds.
+ * @param response The response of the request.
+ * @returns `true` if the full time passed, `false` if the client closed the connection first.
+ *
+ * @example
+ * const isComplete = await waitFor(1000, response);
+ */
+async function waitFor(ms: number, response: ServerResponse): Promise<boolean> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+
+  response.once("close", abort);
+
+  try {
+    await sleep(ms, undefined, { signal: controller.signal });
+
+    return true;
+  } catch {
+    return false;
+  } finally {
+    response.off("close", abort);
+  }
+}
+
+/**
+ * Sends one line at each interval, so that a client can see if the platform streams the response or holds it until the end.
+ * Each line is a JSON object with the chunk number and the time of the write.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendStreamProbe(context); // GET /stream?ms=5000&interval=500
+ */
+async function sendStreamProbe(context: RouteContext): Promise<void> {
+  const durationMs = readIntegerParameter(context, { name: "ms", fallback: 5000, min: 0, max: MAX_STREAM_MS });
+
+  if (durationMs === undefined) {
+    return;
+  }
+
+  const intervalMs = readIntegerParameter(context, { name: "interval", fallback: 500, min: MIN_STREAM_INTERVAL_MS, max: MAX_STREAM_INTERVAL_MS });
+
+  if (intervalMs === undefined || !startProbe(context.response)) {
+    return;
+  }
+
+  const { response } = context;
+  const chunkCount = Math.floor(durationMs / intervalMs) + 1;
+  const start = performance.now();
+
+  response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+
+  // The array has one entry for each chunk. The loop writes one chunk, then waits, so that the writes are in sequence.
+  for (const chunk of Array.from({ length: chunkCount }, (_value, index) => index)) {
+    response.write(`${JSON.stringify({ chunk: chunk + 1, of: chunkCount, elapsedMs: Math.round(performance.now() - start) })}\n`);
+
+    const isLast = chunk === chunkCount - 1;
+
+    if (isLast || !(await waitFor(intervalMs, response))) {
+      break;
+    }
+  }
+
+  response.end();
+}
+
+/**
+ * Sends a body of the requested size, so that a client can find the maximum response size that the platform permits.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendSizeProbe(context); // GET /size?bytes=5000000
+ */
+async function sendSizeProbe(context: RouteContext): Promise<void> {
+  const bytes = readIntegerParameter(context, { name: "bytes", fallback: 1024 * 1024, min: 0, max: MAX_SIZE_BYTES });
+
+  if (bytes === undefined || !startProbe(context.response)) {
+    return;
+  }
+
+  context.response.writeHead(200, { "content-type": "application/octet-stream", "content-length": bytes });
+
+  try {
+    // The pipeline waits for the client between the chunks, so the server holds one chunk in memory, not the full body.
+    await pipeline(Readable.from(fillerChunks(bytes)), context.response);
+  } catch {
+    // The client closed the connection before the end of the body. The probe has no more work.
+  }
+}
+
+/**
+ * Gives the chunks of a body of zero bytes. Each chunk is a view of the same buffer.
+ *
+ * @param bytes The size of the body.
+ * @returns A generator of the chunks.
+ *
+ * @example
+ * [...fillerChunks(70_000)].map((chunk) => chunk.length); // [65536, 4464]
+ */
+function* fillerChunks(bytes: number): Generator<Buffer> {
+  for (let remaining = bytes; remaining > 0; remaining -= FILLER.length) {
+    yield remaining >= FILLER.length ? FILLER : FILLER.subarray(0, remaining);
+  }
+}
+
+/**
+ * Handles a WebSocket upgrade request for `/ws`. The probe sends each text message back to the client.
+ * The server has no WebSocket library, so this function does the handshake of RFC 6455 and reads small frames only.
+ *
+ * @param request The upgrade request.
+ * @param socket The connection.
+ * @returns Nothing.
+ *
+ * @example
+ * server.on("upgrade", upgradeToWebSocket);
+ */
+function upgradeToWebSocket(request: IncomingMessage, socket: Duplex): void {
+  instance.requestCount += 1;
+  instance.firstRequestAt ||= Date.now();
+
+  const status = getUpgradeRefusal(request);
+
+  if (status !== undefined) {
+    socket.end(`HTTP/1.1 ${status} Refused\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n`);
+    return;
+  }
+
+  const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}${WEBSOCKET_GUID}`).digest("base64");
+  const state: WebSocketState = { pending: Buffer.alloc(0), messageCount: 0 };
+
+  // The timer closes a connection that stays open, so that one client cannot hold a probe slot.
+  const timer = setTimeout(() => closeWebSocket(socket, WEBSOCKET_CLOSE_POLICY), MAX_WEBSOCKET_MS);
+
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.on("error", () => socket.destroy());
+  socket.once("close", () => {
+    clearTimeout(timer);
+    endProbe();
+  });
+  socket.on("data", (data: Buffer) => {
+    state.pending = Buffer.concat([state.pending, data]);
+    state.pending = readWebSocketFrames(socket, state);
+  });
+}
+
+/**
+ * Examines an upgrade request. The checks are the same as for a GET route: transport, session, route, and probe limits.
+ *
+ * @param request The upgrade request.
+ * @returns The status code of the refusal, or `undefined` if the server accepts the upgrade.
+ *
+ * @example
+ * const status = getUpgradeRefusal(request); // 401 for a request with no session
+ */
+function getUpgradeRefusal(request: IncomingMessage): number | undefined {
+  if (!hasSafeTransport(request)) {
+    return 403;
+  }
+
+  if (!hasSession(request.headers.cookie, Date.now())) {
+    return 401;
+  }
+
+  const path = new URL(request.url ?? "/", "http://localhost").pathname;
+
+  if (path !== WEBSOCKET_PATH) {
+    return 404;
+  }
+
+  // If a page of a different origin opens the socket, refuse the request, because a browser sends no preflight for a WebSocket.
+  const origin = request.headers.origin;
+  const isFromOtherOrigin = origin !== undefined && (!URL.canParse(origin) || new URL(origin).host !== request.headers.host);
+
+  if (isFromOtherOrigin) {
+    return 403;
+  }
+
+  const isWebSocketRequest = request.headers.upgrade?.toLowerCase() === "websocket" && Boolean(request.headers["sec-websocket-key"]);
+
+  if (!isWebSocketRequest) {
+    return 400;
+  }
+
+  if (takeProbeSlot(Date.now()) !== undefined) {
+    return 429;
+  }
+
+  return undefined;
+}
+
+/** The data of one WebSocket connection. */
+interface WebSocketState {
+  /** The bytes that came from the client and are not a complete frame yet. */
+  pending: Buffer;
+  messageCount: number;
+}
+
+/**
+ * Reads each complete frame in the buffer and answers it: a text frame gets the same text, a ping gets a pong, a close frame ends the connection.
+ *
+ * @param socket The connection.
+ * @param state The data of the connection. The function increases the message count.
+ * @returns The bytes that are not a complete frame yet.
+ *
+ * @example
+ * state.pending = readWebSocketFrames(socket, state);
+ */
+function readWebSocketFrames(socket: Duplex, state: WebSocketState): Buffer {
+  const { pending } = state;
+  const [first, second] = pending;
+
+  if (first === undefined || second === undefined) {
+    return pending;
+  }
+
+  const opcode = first & 0x0f;
+  const isMasked = (second & 0x80) !== 0;
+  const length = second & 0x7f;
+
+  // A client must mask each frame. A length above 125 needs the extended length field, which this probe does not read.
+  const isTooLarge = length > MAX_WEBSOCKET_PAYLOAD_BYTES;
+
+  if (!isMasked || isTooLarge) {
+    closeWebSocket(socket, isTooLarge ? WEBSOCKET_CLOSE_TOO_LARGE : WEBSOCKET_CLOSE_PROTOCOL);
+    return Buffer.alloc(0);
+  }
+
+  const frameLength = 2 + 4 + length;
+
+  if (pending.length < frameLength) {
+    return pending;
+  }
+
+  const mask = pending.subarray(2, 6);
+  const payload = Buffer.from(pending.subarray(6, frameLength).map((byte, index) => byte ^ (mask[index % 4] ?? 0)));
+
+  state.messageCount += 1;
+
+  const isOverLimit = state.messageCount > MAX_WEBSOCKET_MESSAGES;
+  const isText = opcode === WEBSOCKET_OPCODE_TEXT;
+  const isPing = opcode === WEBSOCKET_OPCODE_PING;
+
+  if (isOverLimit || (!isText && !isPing)) {
+    // A close frame from the client, a frame type that the probe does not read, or too many messages: end the connection.
+    closeWebSocket(socket, isOverLimit ? WEBSOCKET_CLOSE_POLICY : WEBSOCKET_CLOSE_NORMAL);
+    return Buffer.alloc(0);
+  }
+
+  socket.write(Buffer.concat([Buffer.from([0x80 | (isPing ? WEBSOCKET_OPCODE_PONG : WEBSOCKET_OPCODE_TEXT), payload.length]), payload]));
+
+  state.pending = pending.subarray(frameLength);
+
+  return readWebSocketFrames(socket, state);
+}
+
+/**
+ * Sends a close frame and ends the connection.
+ *
+ * @param socket The connection.
+ * @param code The WebSocket close code.
+ * @returns Nothing.
+ *
+ * @example
+ * closeWebSocket(socket, 1000);
+ */
+function closeWebSocket(socket: Duplex, code: number): void {
+  // Stop the frame reader, because the server must write nothing after the close frame.
+  socket.removeAllListeners("data");
+  socket.end(Buffer.from([0x80 | WEBSOCKET_OPCODE_CLOSE, 2, code >> 8, code & 0xff]));
 }
 
 // Page rendering

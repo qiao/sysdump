@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
-import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from "node:http";
+import { request, WebSocket, type IncomingHttpHeaders, type OutgoingHttpHeaders } from "node:http";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -145,6 +145,56 @@ const LINUX_FILES: Record<string, string> = {
   "/dev/nvidia0": "",
 };
 
+// The headers of a WebSocket handshake. The key is the example key of RFC 6455.
+const UPGRADE_HEADERS = { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" };
+
+/**
+ * Sends one request and records the time of each body chunk, to see if the server streams the body.
+ *
+ * @param server The test server.
+ * @param path The path and the query.
+ * @param cookie The session cookie.
+ * @returns The status, the lines of the body, and the arrival time of each chunk in milliseconds.
+ *
+ * @example
+ * const { arrivals } = await readChunks(server, "/stream?ms=300&interval=100", cookie);
+ */
+async function readChunks(server: TestServer, path: string, cookie: string): Promise<{ status: number; lines: string[]; arrivals: number[] }> {
+  const outgoing = request({ host: "127.0.0.1", port: server.port, path, headers: { host: `localhost:${server.port}`, cookie } }).end();
+  const [incoming] = await once(outgoing, "response");
+  const arrivals: number[] = [];
+  let body = "";
+
+  incoming.on("data", (chunk: Buffer) => {
+    arrivals.push(performance.now());
+    body += String(chunk);
+  });
+  await once(incoming, "end");
+
+  return { status: incoming.statusCode, lines: body.split("\n").filter(Boolean), arrivals };
+}
+
+/**
+ * Opens a WebSocket to the `/ws` probe.
+ *
+ * @param server The test server.
+ * @param headers The headers of the handshake, such as the session cookie.
+ * @returns The socket, and a promise of the first event type: `open`, or `error` if the server refused the upgrade.
+ *
+ * @example
+ * const { socket, opened } = openWebSocket(server, { cookie });
+ * assert.equal(await opened, "open");
+ */
+function openWebSocket(server: TestServer, headers: Record<string, string>): { socket: InstanceType<typeof WebSocket>; opened: Promise<string> } {
+  const socket = new WebSocket(`ws://localhost:${server.port}/ws`, { headers });
+  const opened = new Promise<string>((resolve) => {
+    socket.addEventListener("open", () => resolve("open"));
+    socket.addEventListener("error", () => resolve("error"));
+  });
+
+  return { socket, opened };
+}
+
 /**
  * Makes a temporary directory that holds example Linux system files, for `SYSDUMP_FS_ROOT`.
  *
@@ -242,6 +292,10 @@ describe("with a password in the environment", () => {
     { method: "GET", path: "/style.css" },
     { method: "GET", path: "/not-a-route" },
     { method: "GET", path: "/json" },
+    { method: "GET", path: "/sleep?ms=1" },
+    { method: "GET", path: "/stream?ms=0" },
+    { method: "GET", path: "/size?bytes=1" },
+    { method: "GET", path: "/ws", headers: UPGRADE_HEADERS },
     { method: "GET", path: "/", headers: { accept: "application/json" } },
     { method: "GET", path: "/login" },
     { method: "POST", path: "/" },
@@ -537,6 +591,135 @@ describe("the system sections on a host with no Linux system files", () => {
     assert.equal(typeof clock!.utcOffset, "number");
     assert.equal(typeof runtime!.v8HeapLimit, "number");
     assert.ok(Array.isArray(runtime!.execArguments));
+  });
+});
+
+describe("the limit probes", () => {
+  let server: TestServer;
+  let cookie: string;
+
+  before(async () => {
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD } });
+    cookie = await openSession(server);
+  });
+
+  after(() => server.child.kill());
+
+  test("/sleep waits for the requested time", async () => {
+    const response = await send(server, { path: "/sleep?ms=120", headers: { cookie } });
+    const body = JSON.parse(response.body);
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.equal(body.requestedMs, 120);
+    assert.ok(body.sleptMs >= 100);
+  });
+
+  test("/stream sends the chunks at the interval, not all at the end", async () => {
+    const { status, lines, arrivals } = await readChunks(server, "/stream?ms=300&interval=100", cookie);
+    const chunks = lines.map((line) => JSON.parse(line));
+
+    assert.equal(status, 200);
+    assert.deepEqual(chunks.map((chunk) => chunk.chunk), [1, 2, 3, 4]);
+    assert.ok(chunks.every((chunk) => chunk.of === 4 && typeof chunk.elapsedMs === "number"));
+    assert.ok(arrivals.at(-1)! - arrivals[0]! >= 200);
+  });
+
+  test("/size sends a body of the requested size", async () => {
+    const response = await send(server, { path: "/size?bytes=200000", headers: { cookie } });
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["content-length"], "200000");
+    assert.equal(Buffer.byteLength(response.body), 200000);
+  });
+
+  const invalid = ["/sleep?ms=900001", "/sleep?ms=-1", "/sleep?ms=abc", "/sleep?ms=1.5", "/stream?ms=900001", "/stream?interval=99", "/stream?interval=60001", "/size?bytes=67108865", "/size?bytes=-1"];
+
+  invalid.forEach((path) => {
+    test(`${path} is refused, because the value is not in the limits`, async () => {
+      const response = await send(server, { path, headers: { cookie } });
+      const body = JSON.parse(response.body);
+
+      assert.equal(response.status, 400);
+      assert.equal(typeof body.max, "number");
+    });
+  });
+
+  test("/ws sends each text message back", async () => {
+    const { socket, opened } = openWebSocket(server, { cookie });
+    assert.equal(await opened, "open");
+
+    socket.send("example message");
+    const [message] = await once(socket, "message");
+    assert.equal(message.data, "example message");
+
+    socket.close();
+    await once(socket, "close");
+  });
+
+  test("/ws closes the connection for a message above 125 bytes", async () => {
+    const { socket, opened } = openWebSocket(server, { cookie });
+    assert.equal(await opened, "open");
+
+    socket.send("a".repeat(126));
+    const [close] = await once(socket, "close");
+    assert.equal(close.code, 1009);
+  });
+
+  test("/ws refuses a client with no session and a page of a different origin", async () => {
+    const withNoSession = openWebSocket(server, {});
+    const fromOtherOrigin = openWebSocket(server, { cookie, origin: "https://other.example" });
+
+    assert.equal(await withNoSession.opened, "error");
+    assert.equal(await fromOtherOrigin.opened, "error");
+  });
+});
+
+describe("the probe limits", () => {
+  let server: TestServer;
+  let cookie: string;
+
+  before(async () => {
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD } });
+    cookie = await openSession(server);
+  });
+
+  after(() => server.child.kill());
+
+  test("the server runs 4 probes at the same time and refuses the next probe", async () => {
+    const running = Array.from({ length: 4 }, () => send(server, { path: "/sleep?ms=400", headers: { cookie } }));
+
+    // Wait until the server has the 4 requests.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const refused = await send(server, { path: "/sleep?ms=1", headers: { cookie } });
+    const done = await Promise.all(running);
+    const afterwards = await send(server, { path: "/sleep?ms=1", headers: { cookie } });
+
+    assert.equal(refused.status, 429);
+    assert.ok(Number(refused.headers["retry-after"]) > 0);
+    done.forEach((response) => assert.equal(response.status, 200));
+    assert.equal(afterwards.status, 200);
+  });
+
+  test("more than 30 probes in one minute are refused on each probe route", async () => {
+    // The test above used 5 of the 30 probes of this minute, because a probe that the server refuses for the active limit does not count.
+    // A probe in sequence releases its slot before the next probe.
+    for (const _index of Array.from({ length: 25 })) {
+      assert.equal((await send(server, { path: "/size?bytes=1", headers: { cookie } })).status, 200);
+    }
+
+    const refused = await Promise.all(["/size?bytes=1", "/sleep?ms=1", "/stream?ms=0"].map((path) => send(server, { path, headers: { cookie } })));
+    const socket = openWebSocket(server, { cookie });
+
+    refused.forEach((response) => {
+      assert.equal(response.status, 429);
+      assert.ok(Number(response.headers["retry-after"]) > 0);
+    });
+    assert.equal(await socket.opened, "error");
+
+    // The limit is for the probes only. The page and the JSON output stay available.
+    assert.equal((await send(server, { path: "/json", headers: { cookie } })).status, 200);
   });
 });
 
