@@ -23,6 +23,9 @@ const REDACTED = "[redacted]";
 // Separates the keys of sysdump from other uses of the same password.
 const KEY_SALT = "sysdump-v1";
 
+// Increase this number when a key of the JSON output gets a new name or a new meaning.
+const JSON_SCHEMA_VERSION = 1;
+
 const SIGN_IN_PATH = "/login";
 const SESSION_COOKIE = "sysdump_session";
 const SESSION_SECONDS = 3600;
@@ -172,6 +175,23 @@ const REMOTE_HEAD = `${REMOTE_LINKS}
 ${PAGE_CSS}
 </style>`;
 
+/** The data that a route gets for one request. */
+interface RouteContext {
+  request: IncomingMessage;
+  response: ServerResponse;
+  /** The request URL. The origin is a placeholder, because a route uses only the path and the query. */
+  url: URL;
+}
+
+/** Sends the response of one GET route. The server calls a route only for a client with a session. */
+type Route = (context: RouteContext) => Promise<void> | void;
+
+// Each GET route that shows data. The server sends status 404 for a path that is not in this table.
+const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
+  ["/", sendSnapshot],
+  ["/json", sendJson],
+]);
+
 // Reads the password before the server takes requests, and removes it from the data that the page shows.
 const credentials = loadCredentials();
 
@@ -182,7 +202,8 @@ const attempts = { count: 0, windowStart: 0 };
 const assets = await loadAssets();
 
 const server = createServer(async (request, response) => {
-  const path = request.url?.split("?")[0] ?? "/";
+  const url = new URL(request.url ?? "/", "http://localhost");
+  const path = url.pathname;
 
   Object.entries(SECURITY_HEADERS).forEach(([name, value]) => response.setHeader(name, value));
 
@@ -210,15 +231,15 @@ const server = createServer(async (request, response) => {
     return;
   }
 
-  if (request.method !== "GET" || path !== "/") {
+  const route = ROUTES.get(path);
+
+  if (request.method !== "GET" || !route) {
     response.writeHead(404, { "content-type": "text/plain" }).end("Not found\n");
     return;
   }
 
   try {
-    const html = renderPage(request.headers, await collectSystemSnapshot());
-
-    response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
+    await route({ request, response, url });
   } catch (error) {
     console.error(error);
     response.writeHead(500, { "content-type": "text/plain" }).end("Cannot collect the system data\n");
@@ -720,32 +741,155 @@ async function fetchText(url: string, userAgent?: string): Promise<string> {
   return response.text();
 }
 
+// Routes
+
+/**
+ * Sends the snapshot as the HTML page, or as JSON if the client asks for JSON and not for HTML.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendSnapshot({ request, response, url });
+ */
+async function sendSnapshot(context: RouteContext): Promise<void> {
+  const accept = context.request.headers.accept ?? "";
+  const wantsJson = accept.includes("application/json") && !accept.includes("text/html");
+
+  if (wantsJson) {
+    await sendJson(context);
+    return;
+  }
+
+  const snapshot = await collectSystemSnapshot();
+  const html = renderPage(buildSections(context.request.headers, snapshot), snapshot);
+
+  context.response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
+}
+
+/**
+ * Sends the snapshot as JSON, so that a script can compare 2 runtimes.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendJson({ request, response, url });
+ */
+async function sendJson({ request, response }: RouteContext): Promise<void> {
+  const snapshot = await collectSystemSnapshot();
+  const body = toJsonSnapshot(buildSections(request.headers, snapshot), snapshot);
+
+  response.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(`${JSON.stringify(body, null, 2)}\n`);
+}
+
+/** The JSON form of the snapshot. Each section is an object, so that `jq` and `diff` can address one value by its key. */
+interface JsonSnapshot {
+  /** Changes when a key gets a new name or a new meaning. */
+  schemaVersion: number;
+  collectedAt: string;
+  sections: Record<string, Record<string, JsonValue>>;
+}
+
+/**
+ * Converts the sections to the JSON form. A row with no source gives `null`.
+ *
+ * @param sections The sections of the page.
+ * @param snapshot The system data for this request.
+ * @returns The JSON snapshot.
+ *
+ * @example
+ * const body = toJsonSnapshot(buildSections(request.headers, snapshot), snapshot);
+ * body.sections.memory.total; // 17179869184
+ */
+function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot): JsonSnapshot {
+  const entries = sections.map((section) => {
+    const keys = toJsonKeys(section);
+    const values = section.rows.map((row, index): [string, JsonValue] => [keys[index] ?? row.label, toJsonValue(row)]);
+
+    return [section.id, Object.fromEntries(values)];
+  });
+
+  return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, sections: Object.fromEntries(entries) };
+}
+
+/**
+ * Returns the machine value of a row.
+ *
+ * @param row The row.
+ * @returns `null` if the source of the row is absent, the raw value if the row has one, or the text that the page shows.
+ *
+ * @example
+ * toJsonValue({ label: "Total", value: "16.00 GiB", raw: 17179869184 }); // 17179869184
+ */
+function toJsonValue(row: Row): JsonValue {
+  if (row.isAbsent) {
+    return null;
+  }
+
+  return row.raw ?? row.value;
+}
+
+/**
+ * Builds one unique JSON key for each row of a section.
+ * A section of identifiers, such as the environment, keeps each label. Each other section gets camel case keys.
+ * A key that repeats in the same section, such as a network interface name, gets a numeric suffix.
+ *
+ * @param section The section.
+ * @returns The keys, in the order of the rows.
+ *
+ * @example
+ * toJsonKeys({ id: "memory", title: "Memory", keyLabel: "Measure", mono: false, rows: [{ label: "Process RSS", value: "1 MiB" }] }); // ["processRss"]
+ */
+function toJsonKeys(section: Section): string[] {
+  const seen = new Map<string, number>();
+
+  return section.rows.map((row) => {
+    const base = row.key ?? (section.mono ? row.label : toCamelCase(row.label));
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+
+    if (count === 0) {
+      return base;
+    }
+
+    return `${base}-${count + 1}`;
+  });
+}
+
+/**
+ * Converts a label to a camel case key.
+ *
+ * @param label The label of a row.
+ * @returns The key.
+ *
+ * @example
+ * toCamelCase("Process heap used"); // "processHeapUsed"
+ */
+function toCamelCase(label: string): string {
+  const words = label.split(/[^A-Za-z0-9]+/).filter(Boolean);
+
+  return words.map((word, index) => (index === 0 ? word.toLowerCase() : `${word.charAt(0).toUpperCase()}${word.slice(1).toLowerCase()}`)).join("");
+}
+
 // Page rendering
 
 /**
- * Renders the full HTML page. Every value goes through `escapeHtml`, because headers and environment values can hold markup.
+ * Builds the sections that the page and the JSON output show, in the order of the page.
  *
  * @param headers The request headers.
  * @param snapshot The system data for this request.
- * @returns The HTML document.
+ * @returns The sections.
  *
  * @example
- * response.end(renderPage(request.headers, await collectSystemSnapshot()));
+ * const sections = buildSections(request.headers, await collectSystemSnapshot());
  */
-function renderPage(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): string {
+function buildSections(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): Section[] {
   const headerRows: Row[] = Object.entries(headers)
     .map(([label, value]) => ({ label, value: hideSessionCookie(Array.isArray(value) ? value.join(", ") : (value ?? "")) }))
     .sort((a, b) => a.label.localeCompare(b.label));
 
-  const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
-  const osVersion = findRow(snapshot.os, ["ProductVersion"]);
-  const osLabel = [osName, osVersion].filter(Boolean).join(" ") || os.platform();
-
-  // Without a cgroup limit, constrainedMemory() returns 0 or a value near 2^64, so only a value below the host total is a real limit.
-  const constrainedMemory = process.constrainedMemory();
-  const memoryLimit = constrainedMemory > 0 && constrainedMemory < snapshot.memoryTotal ? constrainedMemory : 0;
-
-  const sections: Section[] = [
+  return [
     { id: "headers", title: "Headers", keyLabel: "Header", rows: headerRows, mono: true },
     { id: "env", title: "Environment", keyLabel: "Variable", rows: snapshot.env, mono: true },
     { id: "os", title: "OS", keyLabel: "Field", rows: snapshot.os, mono: false },
@@ -758,6 +902,26 @@ function renderPage(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): str
     { id: "process", title: "Process", keyLabel: "Field", rows: snapshot.process, mono: false },
     { id: "versions", title: "Versions", keyLabel: "Component", rows: snapshot.versions, mono: true },
   ];
+}
+
+/**
+ * Renders the full HTML page. Every value goes through `escapeHtml`, because headers and environment values can hold markup.
+ *
+ * @param sections The sections of the page.
+ * @param snapshot The system data for this request.
+ * @returns The HTML document.
+ *
+ * @example
+ * response.end(renderPage(buildSections(request.headers, snapshot), snapshot));
+ */
+function renderPage(sections: Section[], snapshot: SystemSnapshot): string {
+  const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
+  const osVersion = findRow(snapshot.os, ["ProductVersion"]);
+  const osLabel = [osName, osVersion].filter(Boolean).join(" ") || os.platform();
+
+  // Without a cgroup limit, constrainedMemory() returns 0 or a value near 2^64, so only a value below the host total is a real limit.
+  const constrainedMemory = process.constrainedMemory();
+  const memoryLimit = constrainedMemory > 0 && constrainedMemory < snapshot.memoryTotal ? constrainedMemory : 0;
 
   const stats = [
     renderStat("OS", osLabel, os.hostname(), true),
@@ -822,7 +986,7 @@ function renderSection({ id, title, keyLabel, rows, mono }: Section): string {
   const body = rows
     .map((row, index) => {
       const rowId = rowIds[index] ?? "";
-      const value = row.value ? escapeHtml(row.value) : `<span class="vbg-custom-empty">empty</span>`;
+      const value = renderValue(row);
 
       return `<tr id="${rowId}" class="vbg-custom-row"><th scope="row" class="${keyClass}"><a href="#${rowId}" class="vbg-custom-anchor">${escapeHtml(row.label)}</a></th><td class="${valueClass}">${value}</td></tr>`;
     })
@@ -843,6 +1007,31 @@ ${body}
 </div>
 </div>
 </section>`;
+}
+
+/**
+ * Renders the value of a row. An empty value and an absent value get the secondary style, so that a reader sees that the text is not data.
+ *
+ * @param row The row.
+ * @returns The HTML of the value.
+ *
+ * @example
+ * renderValue({ label: "Total", value: "16.00 GiB", hint: "17,179,869,184 bytes" }); // '<span title="17,179,869,184 bytes">16.00 GiB</span>'
+ */
+function renderValue(row: Row): string {
+  if (!row.value) {
+    return `<span class="vbg-custom-empty">Empty string</span>`;
+  }
+
+  if (row.isAbsent) {
+    return `<span class="vbg-custom-empty">${escapeHtml(row.value)}</span>`;
+  }
+
+  if (row.hint) {
+    return `<span title="${escapeHtml(row.hint)}">${escapeHtml(row.value)}</span>`;
+  }
+
+  return escapeHtml(row.value);
 }
 
 function findRow(rows: Row[], labels: string[]): string | undefined {
@@ -878,10 +1067,22 @@ function escapeHtml(value: string): string {
 
 // System data collection
 
+/** A value that JSON can hold. */
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
 /** A label and value pair that the page shows as one table row. */
 interface Row {
   label: string;
+  /** The text that the page shows. */
   value: string;
+  /** The key in the JSON output. The default comes from the label. */
+  key?: string;
+  /** The machine value for the JSON output, such as a byte count. The default is `value`. */
+  raw?: JsonValue;
+  /** The exact value with its unit. The page shows it when the pointer is on the value. */
+  hint?: string;
+  /** `true` if the host does not have the source of the value. `value` then gives the reason. */
+  isAbsent?: boolean;
 }
 
 /** The content of one system file. `content` is `null` when the file cannot be read. */
@@ -969,6 +1170,61 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 ** exponent).toFixed(2)} ${units[exponent]}`;
 }
 
+/**
+ * Builds a row for a byte count. The page shows a binary unit, and the JSON output gets the exact count.
+ *
+ * @param label The label of the row.
+ * @param bytes The byte count.
+ * @returns The row.
+ *
+ * @example
+ * bytesRow("Total", 17179869184); // { label: "Total", value: "16.00 GiB", raw: 17179869184, hint: "17,179,869,184 bytes" }
+ */
+function bytesRow(label: string, bytes: number): Row {
+  return { label, value: formatBytes(bytes), raw: bytes, hint: `${formatCount(bytes)} bytes` };
+}
+
+/**
+ * Builds a row for a duration. The page shows days, hours, minutes, and seconds, and the JSON output gets the seconds.
+ *
+ * @param label The label of the row.
+ * @param seconds The duration in seconds.
+ * @returns The row.
+ *
+ * @example
+ * durationRow("Uptime", 3725.4); // { label: "Uptime", value: "0d 1h 2m 5s", raw: 3725.4, hint: "3,725.4 seconds" }
+ */
+function durationRow(label: string, seconds: number): Row {
+  return { label, value: formatDuration(seconds), raw: seconds, hint: `${formatCount(seconds)} seconds` };
+}
+
+/**
+ * Builds a row for a value that the host cannot give. The JSON output gets `null`.
+ *
+ * @param label The label of the row.
+ * @param reason The reason, which the page shows after "Not available: ".
+ * @returns The row.
+ *
+ * @example
+ * absentRow("Seccomp mode", "/proc/self/status exists only on Linux");
+ */
+function absentRow(label: string, reason: string): Row {
+  return { label, value: `Not available: ${reason}`, isAbsent: true };
+}
+
+/**
+ * Formats a number with a comma between each group of 3 digits, so that a person can read a large count.
+ *
+ * @param count The number.
+ * @returns The formatted number, with 3 decimal places at most.
+ *
+ * @example
+ * formatCount(17179869184); // "17,179,869,184"
+ */
+function formatCount(count: number): string {
+  return count.toLocaleString("en-US", { maximumFractionDigits: 3 });
+}
+
 // The OS and limit sections read these files. The files exist only on Linux hosts.
 const RAW_FILE_PATHS = ["/etc/os-release", "/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/memory.max"];
 
@@ -1049,8 +1305,8 @@ function getUname(): Row[] {
     { label: "Platform", value: os.platform() },
     { label: "Architecture", value: os.arch() },
     { label: "Endianness", value: os.endianness() },
-    { label: "Uptime", value: formatDuration(os.uptime()) },
-    { label: "Load average (1, 5, 15 min)", value: os.loadavg().map((load) => load.toFixed(2)).join(", ") },
+    durationRow("Uptime", os.uptime()),
+    { label: "Load average (1, 5, 15 min)", key: "loadAverage", value: os.loadavg().map((load) => load.toFixed(2)).join(", "), raw: os.loadavg() },
     { label: "Home directory", value: os.homedir() },
     { label: "Temp directory", value: os.tmpdir() },
   ];
@@ -1061,17 +1317,23 @@ function getMemory(): Row[] {
   const free = os.freemem();
   const usage = process.memoryUsage();
 
+  const used = total - free;
+  const limit = process.constrainedMemory();
+
+  // Without a cgroup limit, constrainedMemory() returns 0 or a value near 2^64, so only a value below the host total is a real limit.
+  const hasLimit = limit > 0 && limit < total;
+
   return [
-    { label: "Total", value: formatBytes(total) },
-    { label: "Free", value: formatBytes(free) },
-    { label: "Used", value: `${formatBytes(total - free)} (${(((total - free) / total) * 100).toFixed(1)}%)` },
-    { label: "Process RSS", value: formatBytes(usage.rss) },
-    { label: "Process heap used", value: formatBytes(usage.heapUsed) },
-    { label: "Process heap total", value: formatBytes(usage.heapTotal) },
-    { label: "Process external", value: formatBytes(usage.external) },
-    { label: "Process array buffers", value: formatBytes(usage.arrayBuffers) },
-    { label: "Constrained memory", value: formatLimit(process.constrainedMemory(), total) },
-    { label: "Available memory", value: formatBytes(process.availableMemory()) },
+    bytesRow("Total", total),
+    bytesRow("Free", free),
+    { label: "Used", value: `${formatBytes(used)} (${((used / total) * 100).toFixed(1)}%)`, raw: used, hint: `${formatCount(used)} bytes` },
+    hasLimit ? bytesRow("Memory limit", limit) : { label: "Memory limit", value: "No limit: the process can use the total of the host", raw: null },
+    bytesRow("Available memory", process.availableMemory()),
+    bytesRow("Process RSS", usage.rss),
+    bytesRow("Process heap used", usage.heapUsed),
+    bytesRow("Process heap total", usage.heapTotal),
+    bytesRow("Process external", usage.external),
+    bytesRow("Process array buffers", usage.arrayBuffers),
   ];
 }
 
@@ -1122,28 +1384,18 @@ function getProcess(): Row[] {
   const user = os.userInfo();
 
   return [
-    { label: "PID", value: String(process.pid) },
-    { label: "Parent PID", value: String(process.ppid) },
+    { label: "PID", value: String(process.pid), raw: process.pid },
+    { label: "Parent PID", value: String(process.ppid), raw: process.ppid },
     { label: "User", value: `${user.username} (uid ${user.uid}, gid ${user.gid})` },
     { label: "Shell", value: user.shell ?? "none" },
     { label: "Working directory", value: process.cwd() },
     { label: "Executable", value: process.execPath },
     { label: "Arguments", value: process.argv.join(" ") },
     { label: "Exec arguments", value: process.execArgv.join(" ") || "none" },
-    { label: "Process uptime", value: formatDuration(process.uptime()) },
+    durationRow("Process uptime", process.uptime()),
     { label: "Process title", value: process.title },
     { label: "Time zone", value: Intl.DateTimeFormat().resolvedOptions().timeZone },
   ];
-}
-
-function formatLimit(limit: number, total: number): string {
-  const hasLimit = limit > 0 && limit < total;
-
-  if (!hasLimit) {
-    return "No limit";
-  }
-
-  return formatBytes(limit);
 }
 
 function formatDuration(seconds: number): string {

@@ -124,6 +124,20 @@ async function send(server: TestServer, { method = "GET", path = "/", headers = 
 }
 
 /**
+ * Signs in with the correct password and returns the cookie for the next requests.
+ *
+ * @param server The test server.
+ * @returns The `name=value` pair of the session cookie.
+ *
+ * @example
+ * const cookie = await openSession(server);
+ * const response = await send(server, { path: "/json", headers: { cookie } });
+ */
+async function openSession(server: TestServer): Promise<string> {
+  return readSessionCookie(await signIn(server, PASSWORD)).pair;
+}
+
+/**
  * Signs in with a password.
  *
  * @param server The test server.
@@ -168,6 +182,8 @@ describe("with a password in the environment", () => {
     { method: "HEAD", path: "/" },
     { method: "GET", path: "/style.css" },
     { method: "GET", path: "/not-a-route" },
+    { method: "GET", path: "/json" },
+    { method: "GET", path: "/", headers: { accept: "application/json" } },
     { method: "GET", path: "/login" },
     { method: "POST", path: "/" },
     { method: "PUT", path: "/" },
@@ -270,6 +286,64 @@ describe("with a password in the environment", () => {
 
     assert.equal(response.status, 413);
     assert.equal(response.headers["set-cookie"], undefined);
+  });
+});
+
+describe("the JSON output", () => {
+  let server: TestServer;
+  let cookie: string;
+
+  before(async () => {
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD, PASSWORD_COPY: `prefix-${PASSWORD}`, SYSDUMP_TEST_MARKER: MARKER } });
+    cookie = await openSession(server);
+  });
+
+  after(() => server.child.kill());
+
+  test("/json gives each section as an object with machine values", async () => {
+    const response = await send(server, { path: "/json", headers: { cookie, "x-test-header": MARKER } });
+    const body = JSON.parse(response.body);
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.ok(String(response.headers["content-type"]).startsWith("application/json"));
+    assert.equal(body.schemaVersion, 1);
+    assert.ok(!Number.isNaN(Date.parse(body.collectedAt)));
+    assert.equal(body.sections.env.SYSDUMP_TEST_MARKER, MARKER);
+    assert.equal(body.sections.headers["x-test-header"], MARKER);
+    assert.equal(typeof body.sections.memory.total, "number");
+    assert.equal(typeof body.sections.process.pid, "number");
+    assert.equal(typeof body.sections.kernel.uptime, "number");
+  });
+
+  test("the keys are the same in 2 requests, so that a script can compare 2 runs", async () => {
+    const [first, second] = await Promise.all([1, 2].map(() => send(server, { path: "/json", headers: { cookie } })));
+    const keysOf = (response: TestResponse) => Object.entries(JSON.parse(response.body).sections).map(([id, rows]) => [id, Object.keys(Object(rows))]);
+
+    assert.deepEqual(keysOf(first!), keysOf(second!));
+  });
+
+  test("an Accept header for JSON on / gives the JSON output", async () => {
+    const response = await send(server, { headers: { cookie, accept: "application/json" } });
+
+    assert.equal(response.status, 200);
+    assert.ok(String(response.headers["content-type"]).startsWith("application/json"));
+    assert.equal(JSON.parse(response.body).schemaVersion, 1);
+  });
+
+  test("a browser Accept header on / gives the HTML page", async () => {
+    const response = await send(server, { headers: { cookie, accept: "text/html,application/xhtml+xml,application/json;q=0.9" } });
+
+    assert.ok(String(response.headers["content-type"]).startsWith("text/html"));
+  });
+
+  test("the JSON output has no password and no session token", async () => {
+    const response = await send(server, { path: "/json", headers: { cookie } });
+    const [, token = ""] = cookie.split("=");
+
+    assert.ok(token.length > 0);
+    assert.ok(!response.body.includes(PASSWORD));
+    assert.ok(!response.body.includes(token));
   });
 });
 
