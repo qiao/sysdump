@@ -134,6 +134,49 @@ const CLOCK_URL = "https://www.google.com/generate_204";
 const OUTBOUND_TIMEOUT_MS = 3000;
 const MAX_OUTBOUND_BODY_CHARACTERS = 4096;
 
+// The page shows this text for a value that is an empty string.
+const EMPTY_TEXT = "Empty string";
+
+// The page shows the first lines of a longer value, with a control that shows the full value.
+const LONG_VALUE_CHARACTERS = 320;
+
+// The text of a probe row before the reader runs the probe.
+const NOT_RUN_TEXT = "Not run";
+
+const PROBES_SECTION_ID = "probes";
+const LIMIT_PROBE_COUNT = 4;
+
+const STYLE_PATH = "/style.css";
+const SCRIPT_PATH = "/app.js";
+const NOSCRIPT_CSS_PATH = "/noscript.css";
+
+// The page runs only the script of this server, so that markup in a header or a variable cannot run a script.
+const PAGE_CSP = "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/** A platform that the summary can name, the variable that shows it, and the variable that holds its region. */
+interface Platform {
+  name: string;
+  variable: string;
+  regionVariable?: string;
+}
+
+// Each platform sets its variable in the environment of the process. The first match wins.
+const PLATFORMS: Platform[] = [
+  { name: "Vercel", variable: "VERCEL", regionVariable: "VERCEL_REGION" },
+  { name: "AWS Lambda", variable: "AWS_LAMBDA_FUNCTION_NAME", regionVariable: "AWS_REGION" },
+  { name: "AWS ECS", variable: "ECS_CONTAINER_METADATA_URI_V4", regionVariable: "AWS_REGION" },
+  { name: "Google Cloud Run", variable: "K_SERVICE" },
+  { name: "Fly.io", variable: "FLY_APP_NAME", regionVariable: "FLY_REGION" },
+  { name: "Railway", variable: "RAILWAY_PROJECT_ID", regionVariable: "RAILWAY_REPLICA_REGION" },
+  { name: "Render", variable: "RENDER" },
+  { name: "Heroku", variable: "DYNO" },
+  { name: "Azure App Service", variable: "WEBSITE_SITE_NAME", regionVariable: "REGION_NAME" },
+  { name: "Kubernetes", variable: "KUBERNETES_SERVICE_HOST" },
+];
+
+// The region variables that more than one platform uses.
+const REGION_VARIABLES = ["AWS_REGION", "AWS_DEFAULT_REGION"];
+
 const INCORRECT_MESSAGE = "The password is incorrect.";
 const LOCKED_MESSAGE = "Too many attempts. Try again in 1 minute.";
 
@@ -157,13 +200,497 @@ const FETCH_TIMEOUT_MS = 5000;
 // Google Fonts sends woff2 files only to a browser user agent.
 const BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0 Safari/537.36";
 
-const PAGE_CSS = `/* Gives every table the same column split, so values line up from one section to the next. */
+const PAGE_CSS = `/* The sticky bar, the sticky navigation, and the scroll offset use the same heights.
+   The values are in pixels, because the root element is above the element that defines the spacing tokens. */
+.vbg-custom-page {
+  --sysdump-bar-height: 56px;
+  --sysdump-nav-height: 0px;
+  --sysdump-gutter: max(24px, calc(50vw - 40rem));
+  scroll-padding-top: calc(var(--sysdump-bar-height) + var(--sysdump-nav-height) + 24px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-page {
+    interpolate-size: allow-keywords;
+    scroll-behavior: smooth;
+  }
+}
+
+/* The content shows when the fonts are ready, so that no text changes its size in view. The script sets the attribute.
+   If the script does not run, the animation shows the content after 1 second. */
+.vbg-custom-page:not([data-fonts]) body > * {
+  animation: vbg-custom-show 1ms 1s forwards;
+  visibility: hidden;
+}
+
+@keyframes vbg-custom-show {
+  to {
+    visibility: visible;
+  }
+}
+
+/* The top bar stays in view, so that the filter is one key or one tap away at each scroll position. */
+.vbg-custom-bar {
+  align-items: center;
+  background: var(--vbg-surface-primary);
+  block-size: var(--sysdump-bar-height);
+  border-block-end: 1px solid var(--vbg-border-subtle);
+  display: flex;
+  gap: var(--vbg-space-4);
+  inset-block-start: 0;
+  padding-inline: var(--sysdump-gutter);
+  position: sticky;
+  z-index: 3;
+}
+
+.vbg-custom-brand {
+  color: var(--vbg-text-primary);
+  flex: none;
+  font-weight: var(--vbg-weight-medium);
+  text-decoration: none;
+}
+
+.vbg-custom-filter {
+  flex: 1 1 auto;
+  max-inline-size: 30rem;
+  min-inline-size: 0;
+  position: relative;
+}
+
+/* Keeps room at the end of the field for the match count and the key hint. */
+.vbg-custom-filter input {
+  padding-inline-end: 9.5rem;
+}
+
+.vbg-custom-filter input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.vbg-custom-filter-meta {
+  align-items: center;
+  color: var(--vbg-text-secondary);
+  display: flex;
+  font-size: var(--vbg-type-label);
+  font-variant-numeric: tabular-nums;
+  gap: var(--vbg-space-2);
+  inset-block: 0;
+  inset-inline-end: var(--vbg-space-2);
+  pointer-events: none;
+  position: absolute;
+}
+
+.vbg-custom-filter-meta > * {
+  margin: 0;
+}
+
+.vbg-custom-filter-clear {
+  pointer-events: auto;
+}
+
+/* Small quiet controls: the clear control of the filter, the copy controls of a row, and the control that shows a long value. */
+.vbg-custom-small-button {
+  font-size: var(--vbg-type-label);
+  line-height: var(--vbg-leading-caption);
+  min-height: 0;
+  padding: 2px var(--vbg-space-2);
+}
+
+.vbg-custom-bar-spacer {
+  flex: 1 1 0;
+}
+
+.vbg-custom-jump {
+  flex: none;
+}
+
+.vbg-custom-layout {
+  padding-block-end: var(--vbg-space-16);
+  padding-inline: var(--sysdump-gutter);
+}
+
+.vbg-custom-main {
+  min-inline-size: 0;
+  padding-block-start: var(--vbg-space-8);
+}
+
+/* Section navigation. One list is a sticky sidebar on a wide screen and a sticky row on a narrow screen. */
+.vbg-custom-nav ol {
+  display: grid;
+  isolation: isolate;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  position: relative;
+}
+
+.vbg-custom-nav li {
+  margin: 0;
+}
+
+/* Each item has a fixed height, so that the list has the same height before and after the fonts load. */
+.vbg-custom-nav a {
+  align-items: center;
+  block-size: 32px;
+  border-radius: var(--vbg-radius-small);
+  color: var(--vbg-text-secondary);
+  display: flex;
+  font-size: var(--vbg-type-compact);
+  gap: var(--vbg-space-3);
+  justify-content: space-between;
+  line-height: var(--vbg-leading-compact);
+  padding: 0 var(--vbg-space-3);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.vbg-custom-nav a:hover,
+.vbg-custom-nav a[aria-current="true"] {
+  color: var(--vbg-text-primary);
+}
+
+.vbg-custom-nav a[data-empty="true"] {
+  opacity: 0.5;
+}
+
+.vbg-custom-nav-count {
+  font-size: var(--vbg-type-label);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The marker moves to the section in view. Its position and size come from the script.
+   The selector is as specific as the item selector above, so that the marker stays out of the list flow. */
+.vbg-custom-nav li.vbg-custom-nav-marker {
+  background: var(--vbg-surface-secondary);
+  border: 1px solid var(--vbg-border-subtle);
+  border-radius: var(--vbg-radius-small);
+  block-size: var(--sysdump-marker-height, 0);
+  inline-size: var(--sysdump-marker-width, 0);
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  opacity: var(--sysdump-marker-opacity, 0);
+  pointer-events: none;
+  position: absolute;
+  transform: translate(var(--sysdump-marker-x, 0), var(--sysdump-marker-y, 0));
+  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1), inline-size 180ms cubic-bezier(0.2, 0, 0, 1), opacity 120ms ease;
+  z-index: -1;
+}
+
+.vbg-custom-nav-help {
+  border-block-start: 1px solid var(--vbg-border-subtle);
+  color: var(--vbg-text-secondary);
+  display: grid;
+  font-size: var(--vbg-type-label);
+  gap: var(--vbg-space-2);
+  line-height: var(--vbg-leading-caption);
+  margin-block-start: var(--vbg-space-4);
+  padding: var(--vbg-space-4) var(--vbg-space-3) 0;
+}
+
+.vbg-custom-nav-help > * {
+  margin: 0;
+}
+
+.vbg-custom-nav-help dl {
+  column-gap: var(--vbg-space-3);
+  display: grid;
+  grid-template-columns: auto 1fr;
+  row-gap: var(--vbg-space-1);
+}
+
+.vbg-custom-nav-help dt,
+.vbg-custom-nav-help dd {
+  margin: 0;
+}
+
+@media (min-width: 1000px) {
+  .vbg-custom-layout {
+    align-items: start;
+    column-gap: var(--vbg-space-12);
+    display: grid;
+    grid-template-columns: 13.5rem minmax(0, 1fr);
+  }
+
+  .vbg-custom-nav {
+    inset-block-start: calc(var(--sysdump-bar-height) + var(--vbg-space-8));
+    margin-block-start: var(--vbg-space-8);
+    max-block-size: calc(100dvh - var(--sysdump-bar-height) - var(--vbg-space-12));
+    overflow-y: auto;
+    position: sticky;
+  }
+}
+
+@media (max-width: 999px) {
+  .vbg-custom-page {
+    --sysdump-nav-height: 45px;
+    --sysdump-gutter: 16px;
+  }
+
+  .vbg-custom-bar {
+    gap: var(--vbg-space-2);
+  }
+
+  .vbg-custom-brand,
+  .vbg-custom-key-hint,
+  .vbg-custom-bar-spacer,
+  .vbg-custom-nav-help {
+    display: none;
+  }
+
+  .vbg-custom-filter {
+    max-inline-size: none;
+  }
+
+  .vbg-custom-filter input {
+    padding-inline-end: 6.5rem;
+  }
+
+  .vbg-custom-nav {
+    background: var(--vbg-surface-primary);
+    block-size: var(--sysdump-nav-height);
+    border-block-end: 1px solid var(--vbg-border-subtle);
+    inset-block-start: var(--sysdump-bar-height);
+    margin-inline: calc(-1 * var(--sysdump-gutter));
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    position: sticky;
+    scrollbar-width: none;
+    z-index: 2;
+  }
+
+  .vbg-custom-nav ol {
+    display: flex;
+    inline-size: max-content;
+    padding: 6px var(--sysdump-gutter);
+  }
+
+  .vbg-custom-nav a {
+    gap: var(--vbg-space-2);
+    white-space: nowrap;
+  }
+}
+
+/* Opening: the title, the view controls, and the facts that a reader looks for first. */
+.vbg-custom-opening {
+  display: grid;
+  gap: var(--vbg-space-6);
+}
+
+.vbg-custom-opening > *,
+.vbg-custom-opening-head > *,
+.vbg-custom-view > * {
+  margin: 0;
+}
+
+.vbg-custom-opening-head {
+  display: grid;
+  gap: var(--vbg-space-2);
+}
+
+.vbg-custom-view {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vbg-space-3) var(--vbg-space-6);
+  justify-content: space-between;
+}
+
+.vbg-custom-view-state {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-compact);
+  line-height: var(--vbg-leading-compact);
+  max-inline-size: 34rem;
+}
+
+.vbg-custom-view-state strong {
+  color: var(--vbg-text-primary);
+  font-weight: var(--vbg-weight-medium);
+}
+
+.vbg-custom-view-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vbg-space-2);
+}
+
+/* These controls are secondary, so on a touch screen they keep the compact height and do not fill the first screen. */
+.vbg-custom-view-actions > * {
+  min-height: 36px;
+}
+
+.vbg-custom-summary {
+  border-block: 1px solid var(--vbg-border-subtle);
+  display: grid;
+  gap: var(--vbg-space-6);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 0;
+  padding-block: var(--vbg-space-6);
+}
+
+@media (min-width: 720px) {
+  .vbg-custom-summary {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.vbg-custom-summary-item {
+  display: grid;
+  gap: var(--vbg-space-1);
+  min-inline-size: 0;
+}
+
+.vbg-custom-summary-item > * {
+  margin: 0;
+}
+
+.vbg-custom-summary-item dt {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-compact);
+  line-height: var(--vbg-leading-compact);
+}
+
+.vbg-custom-summary-value {
+  color: var(--vbg-text-primary);
+  font-size: var(--vbg-type-subsection);
+  font-weight: var(--vbg-weight-heading);
+  letter-spacing: -0.02em;
+  line-height: var(--vbg-leading-subsection);
+}
+
+.vbg-custom-summary-value a {
+  text-decoration: none;
+}
+
+.vbg-custom-summary-value a:hover {
+  text-decoration: underline;
+}
+
+.vbg-custom-summary-detail {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  line-height: var(--vbg-leading-caption);
+}
+
+/* Keeps each summary text on one line, so a long hostname or OS name cannot push the grid out of line. The tables show the full value. */
+.vbg-custom-fit {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sections. Each section is a details element, so a reader can collapse it also with no script. */
+.vbg-custom-section {
+  scroll-margin-top: 0;
+}
+
+.vbg-custom-details > summary {
+  align-items: baseline;
+  cursor: pointer;
+  display: flex;
+  gap: var(--vbg-space-3);
+  list-style: none;
+  padding-block: var(--vbg-space-2);
+}
+
+.vbg-custom-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.vbg-custom-details > summary > * {
+  margin: 0;
+}
+
+/* The chevron points right for a closed section and down for an open section. */
+.vbg-custom-details > summary::before {
+  align-self: center;
+  border-block-end: 1.5px solid var(--vbg-text-secondary);
+  border-inline-end: 1.5px solid var(--vbg-text-secondary);
+  block-size: 0.5rem;
+  content: "";
+  flex: none;
+  inline-size: 0.5rem;
+  margin-inline: 2px var(--vbg-space-1);
+  transform: rotate(-45deg);
+  transition: transform 150ms ease;
+}
+
+.vbg-custom-details[open] > summary::before {
+  transform: rotate(45deg) translate(-2px, -2px);
+}
+
+.vbg-custom-section-count {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  font-variant-numeric: tabular-nums;
+}
+
+.vbg-custom-permalink {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-compact);
+  opacity: 0;
+  text-decoration: none;
+}
+
+.vbg-custom-details > summary:hover .vbg-custom-permalink,
+.vbg-custom-permalink:focus-visible {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-details::details-content {
+    block-size: 0;
+    overflow: clip;
+    transition: block-size 200ms cubic-bezier(0.2, 0, 0, 1), content-visibility 200ms allow-discrete;
+  }
+
+  .vbg-custom-details[open]::details-content {
+    block-size: auto;
+  }
+}
+
+.vbg-custom-section-body {
+  display: grid;
+  gap: var(--vbg-space-4);
+  padding-block-start: var(--vbg-space-2);
+}
+
+.vbg-custom-section-body > * {
+  margin: 0;
+}
+
+/* Gives every table the same column split, so values line up from one section to the next. */
 .vbg-custom-table {
+  border-collapse: collapse;
+  inline-size: 100%;
   table-layout: fixed;
 }
 
 .vbg-custom-key-col {
-  width: 28%;
+  width: 30%;
+}
+
+/* The key and the value columns use the full width, so the column of the copy controls gets no width. */
+.vbg-custom-value-col {
+  width: 70%;
+}
+
+.vbg-custom-row {
+  position: relative;
+  scroll-margin-top: 0;
+}
+
+@media (min-width: 720px) {
+  /* The page is a lookup table with some hundred rows, so the rows are compact. */
+  .vbg-custom-row > th,
+  .vbg-custom-row > td {
+    padding-block: var(--vbg-space-2);
+    vertical-align: baseline;
+  }
+
+  /* Keeps the end of the value clear of the copy controls, which show above the end of the row. */
+  .vbg-custom-row > .vbg-custom-value {
+    padding-inline-end: 11.5rem;
+  }
 }
 
 /* Values carry the data, so they get the primary color. Keys get the secondary color. */
@@ -177,40 +704,22 @@ const PAGE_CSS = `/* Gives every table the same column split, so values line up 
   color: var(--vbg-text-secondary);
   font-weight: var(--vbg-weight-regular);
   overflow-wrap: anywhere;
+  text-align: start;
 }
 
+/* Text that is not data: an empty value, the reason for an absent value, and a probe that did not run. */
 .vbg-custom-empty {
   color: var(--vbg-text-secondary);
   font-style: italic;
 }
 
-/* Marks the row under the pointer, so the eye can follow it across the gap between key and value. */
-.vbg-custom-section tbody tr:hover {
+/* Marks the row under the pointer or with the keyboard focus, so the eye can follow it across the gap between key and value. */
+.vbg-custom-row:hover,
+.vbg-custom-row:focus-within {
   background: var(--vbg-surface-secondary);
 }
 
-.vbg-custom-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--vbg-space-2) var(--vbg-space-5);
-  margin-top: var(--vbg-space-4);
-}
-
-.vbg-custom-nav a {
-  color: var(--vbg-text-primary);
-  text-decoration: none;
-}
-
-.vbg-custom-nav a:hover {
-  text-decoration: underline;
-}
-
-.vbg-custom-section,
-.vbg-custom-row {
-  scroll-margin-top: var(--vbg-space-6);
-}
-
-/* Each section heading and each key links to itself, so a reader can copy a deep link. */
+/* Each key links to its row, so a reader can copy a deep link. */
 .vbg-custom-anchor {
   color: inherit;
   text-decoration: none;
@@ -229,12 +738,332 @@ const PAGE_CSS = `/* Gives every table the same column split, so values line up 
   color: var(--vbg-text-primary);
 }
 
-/* Keeps each summary value on one line, so long hostnames or OS names cannot push the row out of line. The tables show the full value. */
-.vbg-custom-fit {
-  min-width: 0;
+@keyframes vbg-custom-flash {
+  from {
+    background: var(--vbg-border-strong);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-row:target {
+    animation: vbg-custom-flash 900ms ease-out;
+  }
+}
+
+/* A long value shows 4 lines. The control below it shows the full value. */
+.vbg-custom-clamp {
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  display: -webkit-box;
+  overflow: hidden;
+}
+
+.vbg-custom-clamp[data-open="true"] {
+  display: block;
+}
+
+.vbg-custom-more {
+  margin-block-start: var(--vbg-space-2);
+}
+
+/* A probe value stays on one line, so a result that arrives later moves no content. The title holds the full text. */
+.vbg-custom-oneline {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The copy controls of a row. On a wide screen they show above the end of the row for the pointer and the keyboard focus, so they use no column. */
+.vbg-custom-actions {
+  background: var(--vbg-surface-secondary);
+  border: 0;
+  display: flex;
+  gap: var(--vbg-space-1);
+  inset-block-start: 6px;
+  inset-inline-end: var(--vbg-space-2);
+  opacity: 0;
+  padding: 0;
+  position: absolute;
+  width: auto;
+}
+
+.vbg-custom-row:hover .vbg-custom-actions,
+.vbg-custom-row:focus-within .vbg-custom-actions {
+  opacity: 1;
+}
+
+.vbg-custom-copy[data-copied="true"] {
+  border-color: var(--vbg-border-strong);
+}
+
+@media (max-width: 719px) {
+  /* On a narrow screen the key is above its value, and the copy controls are at the end of the key line. */
+  .vbg-custom-table,
+  .vbg-custom-table tbody {
+    display: block;
+  }
+
+  .vbg-custom-table colgroup {
+    display: none;
+  }
+
+  .vbg-custom-row {
+    border-block-end: 1px solid var(--vbg-border-subtle);
+    column-gap: var(--vbg-space-2);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-block: var(--vbg-space-3);
+  }
+
+  .vbg-custom-row > * {
+    border: 0;
+    padding: 0;
+  }
+
+  .vbg-custom-key {
+    font-size: var(--vbg-type-label);
+    line-height: var(--vbg-leading-caption);
+  }
+
+  .vbg-custom-value {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    margin-block-start: var(--vbg-space-1);
+  }
+
+  .vbg-custom-actions {
+    background: transparent;
+    opacity: 1;
+    position: static;
+  }
+}
+
+/* On a touch screen there is no pointer hover, so the copy controls always show. */
+@media (hover: none) {
+  .vbg-custom-actions {
+    opacity: 1;
+  }
+}
+
+/* On-demand probes. The status line keeps 2 lines, so a result that arrives later moves no content. */
+.vbg-custom-probe {
+  display: grid;
+  gap: var(--vbg-space-3);
+}
+
+.vbg-custom-probe > *,
+.vbg-custom-probe-text > * {
+  margin: 0;
+}
+
+.vbg-custom-probe-text {
+  display: grid;
+  gap: var(--vbg-space-1);
+}
+
+.vbg-custom-probe-controls {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vbg-space-3);
+}
+
+.vbg-custom-probe-controls .vbg-field {
+  inline-size: 12rem;
+}
+
+.vbg-custom-probe-status {
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  block-size: calc(2 * var(--vbg-leading-compact));
+  color: var(--vbg-text-secondary);
+  display: -webkit-box;
+  font-size: var(--vbg-type-compact);
+  line-height: var(--vbg-leading-compact);
+  overflow: hidden;
+}
+
+.vbg-custom-probe-status[data-state="pass"],
+.vbg-custom-probe-status[data-state="fail"] {
+  color: var(--vbg-text-primary);
+}
+
+.vbg-custom-probes {
+  display: grid;
+  gap: var(--vbg-space-8);
+}
+
+.vbg-custom-probes > .vbg-custom-probe + .vbg-custom-probe {
+  border-block-start: 1px solid var(--vbg-border-subtle);
+  padding-block-start: var(--vbg-space-8);
+}
+
+@media (min-width: 720px) {
+  .vbg-custom-probes > .vbg-custom-probe {
+    column-gap: var(--vbg-space-8);
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .vbg-custom-probes .vbg-custom-probe-status {
+    grid-column: 1 / -1;
+  }
+}
+
+/* The text that shows when no row matches the filter. */
+.vbg-custom-no-match {
+  color: var(--vbg-text-secondary);
+  padding-block: var(--vbg-space-12);
+}
+
+/* Jump dialog. */
+.vbg-custom-palette {
+  background: var(--vbg-surface-primary);
+  border: 1px solid var(--vbg-border-default);
+  border-radius: var(--vbg-radius);
+  color: var(--vbg-text-primary);
+  inline-size: min(40rem, calc(100vw - 2 * var(--vbg-space-4)));
+  inset-block-start: 12dvh;
+  margin-block: 0;
+  max-block-size: min(34rem, 76dvh);
+  overflow: hidden;
+  padding: 0;
+}
+
+.vbg-custom-palette[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.vbg-custom-palette::backdrop {
+  background: color-mix(in srgb, var(--vbg-surface-contrast) 55%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-palette[open] {
+    transition: opacity 140ms ease, transform 140ms ease;
+
+    @starting-style {
+      opacity: 0;
+      transform: translateY(-6px);
+    }
+  }
+}
+
+.vbg-custom-palette-field {
+  border-block-end: 1px solid var(--vbg-border-subtle);
+  flex: none;
+  padding: var(--vbg-space-3);
+}
+
+.vbg-custom-palette-list {
+  flex: 1 1 auto;
+  list-style: none;
+  margin: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--vbg-space-2);
+}
+
+.vbg-custom-palette-option {
+  border-radius: var(--vbg-radius-small);
+  cursor: pointer;
+  display: grid;
+  gap: 0 var(--vbg-space-3);
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin: 0;
+  padding: var(--vbg-space-2) var(--vbg-space-3);
+}
+
+.vbg-custom-palette-option[aria-selected="true"] {
+  background: var(--vbg-surface-secondary);
+  outline: 1px solid var(--vbg-border-default);
+}
+
+.vbg-custom-palette-option > * {
+  margin: 0;
+}
+
+.vbg-custom-palette-meta {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  line-height: var(--vbg-leading-caption);
+}
+
+.vbg-custom-palette-value {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  grid-column: 1 / -1;
+  line-height: var(--vbg-leading-caption);
+}
+
+.vbg-custom-palette-foot {
+  border-block-start: 1px solid var(--vbg-border-subtle);
+  color: var(--vbg-text-secondary);
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  font-size: var(--vbg-type-label);
+  gap: var(--vbg-space-2) var(--vbg-space-4);
+  line-height: var(--vbg-leading-caption);
+  margin: 0;
+  padding: var(--vbg-space-2) var(--vbg-space-4);
+}
+
+/* Confirms an action, such as a copy. The text is also a live region for a screen reader. */
+.vbg-custom-toast {
+  background: var(--vbg-surface-contrast);
+  border-radius: var(--vbg-radius-small);
+  color: var(--vbg-text-on-contrast);
+  font-size: var(--vbg-type-compact);
+  inline-size: fit-content;
+  inset-block-end: var(--vbg-space-6);
+  inset-inline: 0;
+  line-height: var(--vbg-leading-compact);
+  margin: 0 auto;
+  max-inline-size: calc(100vw - 2 * var(--vbg-space-4));
+  opacity: 0;
+  padding: var(--vbg-space-2) var(--vbg-space-3);
+  pointer-events: none;
+  position: fixed;
+  transform: translateY(4px);
+  transition: opacity 140ms ease, transform 140ms ease;
+  z-index: 5;
+}
+
+.vbg-custom-toast[data-visible="true"] {
+  opacity: 1;
+  transform: none;
+}
+
+/* The control that goes back to the top shows after the reader scrolls down. It is fixed, so it moves no content. */
+.vbg-custom-top {
+  inset-block-end: var(--vbg-space-6);
+  inset-inline-end: max(var(--vbg-space-4), calc(var(--sysdump-gutter) - var(--vbg-space-16)));
+  opacity: 0;
+  pointer-events: none;
+  position: fixed;
+  transition: opacity 140ms ease;
+  z-index: 4;
+}
+
+.vbg-custom-top[data-visible="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}`;
+
+const NOSCRIPT_CSS = `/* With no script, show each long value in full and hide each control that needs the script. */
+.vbg-custom-clamp {
+  display: block;
+}
+
+[data-needs-script] {
+  display: none !important;
+}
+
+/* With no script, nothing reports that the fonts are ready, so show the content at once. */
+.vbg-custom-page:not([data-fonts]) body > * {
+  animation: none;
+  visibility: visible;
 }`;
 
 const SIGN_IN_CSS = `/* Puts the form in the center, because the form is the only object on the page. */
@@ -298,6 +1127,9 @@ const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
   ["/network", sendNetworkProbe],
   ["/clock", sendClockProbe],
 ]);
+
+// The client functions, which the server sends to the browser as the text of /app.js.
+const CLIENT_FUNCTIONS = [clientStart, clientToast, clientCopy, clientReadRow, clientSyncUrl, clientFilter, clientReveal, clientIsShown, clientScrollWhenShown, clientScrollNear, clientGoTo, clientSections, clientNavigation, clientPalette, clientCopyControls, clientLongValues, clientRunProbe, clientProbes, clientKeyboard];
 
 // Reads the password before the server takes requests, and removes it from the data that the page shows.
 const credentials = loadCredentials();
@@ -795,8 +1627,8 @@ interface SignInAssets {
 }
 
 /**
- * Downloads the brand stylesheet and the Latin Geist fonts once at startup, and serves them from this server.
- * A same-origin stylesheet in <head> blocks the first paint, and preloaded fonts with `font-display: block` do not swap,
+ * Downloads the brand stylesheet and the Latin Geist fonts once at startup, and serves them from this server in one stylesheet.
+ * A same-origin stylesheet in <head> blocks the first paint, and the fonts are in the stylesheet,
  * so the page shows no flash of unstyled text. If the download fails, the page links to the remote files.
  */
 async function loadAssets(): Promise<Assets> {
@@ -806,28 +1638,62 @@ async function loadAssets(): Promise<Assets> {
     const fonts = await Promise.all(faces.map(downloadFontFace));
     const files = new Map<string, Asset>();
 
-    fonts.forEach((font) => files.set(font.path, { type: "font/woff2", body: font.body }));
-
-    const css = [...fonts.map((font) => font.face), brandCss, PAGE_CSS].join("\n");
-    files.set("/style.css", { type: "text/css; charset=utf-8", body: css });
-
-    const preloads = fonts.map((font) => `<link rel="preload" href="${font.path}" as="font" type="font/woff2" crossorigin>`);
+    // The stylesheet holds the fonts as data URLs. A stylesheet in <head> blocks the first paint, so the first paint has the fonts
+    // and no text changes its size later.
+    const inlineFaces = fonts.map((font) => font.face.replace(font.path, `data:font/woff2;base64,${font.body.toString("base64")}`));
+    const css = [...inlineFaces, brandCss, PAGE_CSS].join("\n");
+    files.set(STYLE_PATH, { type: "text/css; charset=utf-8", body: css });
+    addPageFiles(files);
 
     // The sign-in page holds its styles and its font inline, so a client with no session makes no other request.
-    const sans = fonts.find((font) => font.face.includes("'Geist'"));
-    const sansFace = sans ? sans.face.replace(sans.path, `data:font/woff2;base64,${sans.body.toString("base64")}`) : "";
+    const sansFace = inlineFaces.find((face) => face.includes("'Geist'")) ?? "";
     const signInCss = [sansFace, brandCss, SIGN_IN_CSS].join("\n");
     const signIn = { head: `<style>${signInCss}</style>`, csp: buildSignInCsp(hashStyle(signInCss), "data:") };
 
-    return { head: [...preloads, `<link rel="stylesheet" href="/style.css">`].join("\n"), files, signIn };
+    return { head: `<link rel="stylesheet" href="${toVersionedPath(STYLE_PATH, css)}">`, files, signIn };
   } catch (error) {
     console.warn(`Cannot download the styles, so the page links to the remote files: ${String(error)}`);
 
     const head = `${REMOTE_LINKS}\n<style>${SIGN_IN_CSS}</style>`;
     const csp = buildSignInCsp(`https://vercel.com https://fonts.googleapis.com ${hashStyle(SIGN_IN_CSS)}`, "https://fonts.gstatic.com");
 
-    return { head: REMOTE_HEAD, files: new Map(), signIn: { head, csp } };
+    const files = new Map<string, Asset>();
+    addPageFiles(files);
+
+    return { head: REMOTE_HEAD, files, signIn: { head, csp } };
   }
+}
+
+/**
+ * Adds a version to the path of a file. The browser keeps a file for 1 day, so a new version of the file needs a new URL.
+ *
+ * @param path The path of the file.
+ * @param body The content of the file.
+ * @returns The path with a query that changes when the content changes.
+ *
+ * @example
+ * toVersionedPath("/app.js", script); // "/app.js?v=3f2a9c1b"
+ */
+function toVersionedPath(path: string, body: string): string {
+  return `${path}?v=${createHash("sha256").update(body).digest("hex").slice(0, 8)}`;
+}
+
+/**
+ * Adds the browser script and the stylesheet for a browser with no script to the files that the server serves.
+ * These files come from this source file, so the server has them also when the style download fails.
+ *
+ * @param files The files of the server. The function adds 2 entries.
+ * @returns Nothing.
+ *
+ * @example
+ * addPageFiles(files);
+ */
+function addPageFiles(files: Map<string, Asset>): void {
+  // An arrow function around the text keeps the names of the client functions out of the global scope of the page.
+  const script = `"use strict";\n(() => {\n${CLIENT_FUNCTIONS.map(String).join("\n\n")}\n\nclientStart();\n})();\n`;
+
+  files.set(SCRIPT_PATH, { type: "text/javascript; charset=utf-8", body: script });
+  files.set(NOSCRIPT_CSS_PATH, { type: "text/css; charset=utf-8", body: NOSCRIPT_CSS });
 }
 
 /**
@@ -913,10 +1779,10 @@ async function sendSnapshot(context: RouteContext): Promise<void> {
 
   const snapshot = await collectSystemSnapshot(context.requestNumber);
   const sections = buildSections(context.request.headers, snapshot);
-  const isRedacted = isRedactedView(context.url);
-  const html = renderPage(isRedacted ? redactSections(sections) : sections, snapshot);
+  const view = readPageView(context.url);
+  const html = renderPage(view.isRedacted ? redactSections(sections) : sections, snapshot, view);
 
-  context.response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
+  context.response.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": PAGE_CSP }).end(html);
 }
 
 /**
@@ -965,7 +1831,7 @@ interface ToJsonSnapshotOptions {
  * body.sections.memory.total; // 17179869184
  */
 function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot, { isRedacted }: ToJsonSnapshotOptions): JsonSnapshot {
-  const entries = sections.map((section) => {
+  const entries = sections.map(withNoProbeRows).map((section) => {
     const keys = toJsonKeys(section);
     const values = section.rows.map((row, index): [string, JsonValue] => [keys[index] ?? row.label, toJsonValue(row)]);
 
@@ -973,6 +1839,19 @@ function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot, { isRedac
   });
 
   return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, redacted: isRedacted, sections: Object.fromEntries(entries) };
+}
+
+/**
+ * Removes the probe rows of a section. A probe row has no data until the reader runs the probe in the page.
+ *
+ * @param section The section.
+ * @returns The section with the data rows only.
+ *
+ * @example
+ * withNoProbeRows(section).rows.every((row) => row.probe === undefined); // true
+ */
+function withNoProbeRows(section: Section): Section {
+  return { ...section, rows: section.rows.filter((row) => row.probe === undefined) };
 }
 
 /**
@@ -1188,8 +2067,8 @@ async function sendMarkdown({ request, response, requestNumber }: RouteContext):
  */
 function renderMarkdown(sections: Section[], snapshot: SystemSnapshot): string {
   const intro = `# System dump\n\nCollected at ${snapshot.collectedAt} from instance ${instance.id}. Secret values show as ${REDACTED}.`;
-  const tables = sections.map((section) => {
-    const rows = section.rows.map((row) => `| ${toMarkdownCode(row.label)} | ${row.value && !row.isAbsent ? toMarkdownCode(row.value) : row.value || "Empty string"} |`);
+  const tables = sections.map(withNoProbeRows).map((section) => {
+    const rows = section.rows.map((row) => `| ${toMarkdownCode(row.label)} | ${row.value && !row.isAbsent ? toMarkdownCode(row.value) : row.value || EMPTY_TEXT} |`);
 
     return [`## ${section.title}`, "", `| ${section.keyLabel} | Value |`, "|---|---|", ...rows].join("\n");
   });
@@ -1938,19 +2817,39 @@ function buildSections(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): 
     .map(([label, value]) => ({ label, value: hideSessionCookie(Array.isArray(value) ? value.join(", ") : (value ?? "")) }))
     .sort((a, b) => a.label.localeCompare(b.label));
 
+  const targetHosts = NETWORK_TARGETS.map((target) => new URL(target.url).hostname.replace(/^\[|\]$/g, "")).join(", ");
+  const outboundRows: Row[] = [
+    { label: "DNS resolvers", value: getServers().join(", ") || "None", raw: getServers() },
+    { label: "Egress IPv4", value: NOT_RUN_TEXT, probe: "egressIpv4" },
+    { label: "Egress IPv6", value: NOT_RUN_TEXT, probe: "egressIpv6" },
+    { label: `DNS lookup of ${DNS_PROBE_HOST}`, value: NOT_RUN_TEXT, probe: "dns" },
+    ...NETWORK_TARGETS.map((target) => ({ label: target.label, value: NOT_RUN_TEXT, probe: target.id })),
+  ];
+  const outboundProbe: ProbePanel = {
+    route: "/network",
+    action: "Run the outbound probe",
+    description: `The probe sends ${NETWORK_TARGETS.length} HTTPS requests from this host to ${targetHosts}, and 1 DNS lookup. Cloudflare reports the egress address. Each request stops after ${OUTBOUND_TIMEOUT_MS / 1000} s. The page sends no request to a different host until you run the probe.`,
+  };
+  const clockProbe: ProbePanel = {
+    route: "/clock",
+    action: "Measure the clock skew",
+    description: `The probe sends 1 HTTPS request from this host to ${new URL(CLOCK_URL).hostname} and compares its Date header with the clock of this host. The header has a resolution of 1 s, so the accuracy is approximately 0.5 s.`,
+  };
+
   return [
     { id: "headers", title: "Headers", keyLabel: "Header", rows: headerRows, mono: true },
     { id: "env", title: "Environment", keyLabel: "Variable", rows: snapshot.env, mono: true },
     { id: "instance", title: "Instance", keyLabel: "Field", rows: snapshot.instance, mono: false },
-    { id: "os", title: "OS", keyLabel: "Field", rows: snapshot.os, mono: false },
-    { id: "kernel", title: "Kernel", keyLabel: "Field", rows: snapshot.uname, mono: false },
     { id: "cpu", title: "CPU", keyLabel: "CPU", rows: snapshot.cpu.cores, mono: true },
     { id: "memory", title: "Memory", keyLabel: "Measure", rows: snapshot.memory, mono: false },
     { id: "filesystem", title: "Filesystem", keyLabel: "Path", rows: snapshot.filesystem, mono: true },
     { id: "container", title: "Container", keyLabel: "Field", rows: snapshot.container, mono: false },
     { id: "security", title: "Security", keyLabel: "Field", rows: snapshot.security, mono: false },
     { id: "network", title: "Network", keyLabel: "Interface", rows: snapshot.network, mono: true },
-    { id: "clock", title: "Clock", keyLabel: "Field", rows: snapshot.clock, mono: false },
+    { id: "outbound", title: "Outbound network", keyLabel: "Field", rows: outboundRows, mono: false, probe: outboundProbe },
+    { id: "clock", title: "Clock", keyLabel: "Field", rows: [...snapshot.clock, { label: "Clock skew", value: NOT_RUN_TEXT, probe: "clockSkew" }], mono: false, probe: clockProbe },
+    { id: "os", title: "OS", keyLabel: "Field", rows: snapshot.os, mono: false },
+    { id: "kernel", title: "Kernel", keyLabel: "Field", rows: snapshot.uname, mono: false },
     { id: "process", title: "Process", keyLabel: "Field", rows: snapshot.process, mono: false },
     { id: "runtime", title: "Runtime", keyLabel: "Field", rows: snapshot.runtime, mono: false },
     { id: "versions", title: "Versions", keyLabel: "Component", rows: snapshot.versions, mono: true },
@@ -1958,60 +2857,24 @@ function buildSections(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): 
   ];
 }
 
-/**
- * Renders the full HTML page. Every value goes through `escapeHtml`, because headers and environment values can hold markup.
- *
- * @param sections The sections of the page.
- * @param snapshot The system data for this request.
- * @returns The HTML document.
- *
- * @example
- * response.end(renderPage(buildSections(request.headers, snapshot), snapshot));
- */
-function renderPage(sections: Section[], snapshot: SystemSnapshot): string {
-  const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
-  const osVersion = findRow(snapshot.os, ["ProductVersion"]);
-  const osLabel = [osName, osVersion].filter(Boolean).join(" ") || os.platform();
+/** The state of the page that the URL holds, so that a link gives the same view to a second reader. */
+interface PageView {
+  /** `true` if the secret values show as `[redacted]`. */
+  isRedacted: boolean;
+  /** The filter text. The page shows only the rows that have this text. */
+  query: string;
+  /** The IDs of the sections that are collapsed. */
+  collapsed: ReadonlySet<string>;
+}
 
-  // Without a cgroup limit, constrainedMemory() returns 0 or a value near 2^64, so only a value below the host total is a real limit.
-  const constrainedMemory = process.constrainedMemory();
-  const memoryLimit = constrainedMemory > 0 && constrainedMemory < snapshot.memoryTotal ? constrainedMemory : 0;
-
-  const stats = [
-    renderStat("OS", osLabel, os.hostname(), true),
-    renderStat("CPUs", String(snapshot.cpu.count), snapshot.cpu.model, false),
-    renderStat("Memory", formatBytes(memoryLimit || snapshot.memoryTotal), memoryLimit ? "Limit for this process" : "Total on the host", false),
-    renderStat("Node.js", process.versions.node, `${os.type()} ${os.machine()}`, false),
-  ];
-
-  const nav = sections.map((section) => `<a href="#${section.id}">${section.title}</a>`).join("");
-
-  return `<!doctype html>
-<html lang="en" style="color-scheme: dark">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow">
-<title>System dump</title>
-${assets.head}
-</head>
-<body class="vbg-report" data-theme="dark">
-<div class="vbg-shell">
-<a class="vbg-skip-link" href="#main">Skip to content</a>
-<main id="main">
-<section class="vbg-opening">
-<div class="vbg-opening-claim">
-<h1 class="vbg-title">System dump</h1>
-<nav aria-label="Sections" class="vbg-custom-nav">${nav}</nav>
-</div>
-<div class="vbg-opening-proof"><div class="vbg-stat-strip">${stats.join("")}</div></div>
-</section>
-${sections.map(renderSection).join("\n")}
-</main>
-</div>
-</body>
-</html>
-`;
+/** The on-demand action of a section. The page shows its button above the rows that the probe fills. */
+interface ProbePanel {
+  /** The route that runs the probe and gives the JSON result. */
+  route: string;
+  /** The label of the button. */
+  action: string;
+  /** Says what the probe sends, and to which hosts. */
+  description: string;
 }
 
 interface Section {
@@ -2020,51 +2883,319 @@ interface Section {
   keyLabel: string;
   rows: Row[];
   mono: boolean;
+  probe?: ProbePanel;
 }
 
-function renderStat(label: string, value: string, detail: string, monoDetail: boolean): string {
-  const detailClass = monoDetail ? "vbg-stat-detail vbg-mono vbg-custom-fit" : "vbg-stat-detail vbg-custom-fit";
-
-  return `<div class="vbg-stat">
-<p class="vbg-stat-label">${escapeHtml(label)}</p>
-<p class="vbg-stat-value vbg-custom-fit" title="${escapeHtml(value)}">${escapeHtml(value)}</p>
-<p class="${detailClass}" title="${escapeHtml(detail)}">${escapeHtml(detail)}</p>
-</div>`;
+/** One fact of the summary at the top of the page. */
+interface SummaryItem {
+  label: string;
+  value: string;
+  detail: string;
+  /** The ID of the row that holds the full value. */
+  href: string;
 }
 
-function renderSection({ id, title, keyLabel, rows, mono }: Section): string {
+/**
+ * Reads the view of the page from the query of the URL.
+ *
+ * @param url The request URL.
+ * @returns The view.
+ *
+ * @example
+ * readPageView(new URL("http://localhost/?redact=1&q=memory&collapsed=env,headers"));
+ */
+function readPageView(url: URL): PageView {
+  const collapsed = (url.searchParams.get("collapsed") ?? "").split(",").filter(Boolean);
+
+  return { isRedacted: isRedactedView(url), query: (url.searchParams.get("q") ?? "").trim(), collapsed: new Set(collapsed) };
+}
+
+/**
+ * Builds the URL of the page for a view. The browser script builds the same URL when the reader changes the filter or collapses a section.
+ *
+ * @param view The view.
+ * @param path The path of the route.
+ * @returns The path with the query of the view.
+ *
+ * @example
+ * toViewHref({ isRedacted: true, query: "", collapsed: new Set() }, "/"); // "/?redact=1"
+ */
+function toViewHref(view: PageView, path: string): string {
+  const query = new URLSearchParams();
+
+  if (view.isRedacted) {
+    query.set("redact", "1");
+  }
+
+  if (view.query) {
+    query.set("q", view.query);
+  }
+
+  if (view.collapsed.size > 0) {
+    query.set("collapsed", [...view.collapsed].join(","));
+  }
+
+  return query.size > 0 ? `${path}?${query}` : path;
+}
+
+/**
+ * Returns the text of a row that the filter examines. The browser script examines the same text, which it reads from the page.
+ *
+ * @param row The row.
+ * @returns The label and the shown value in small letters.
+ *
+ * @example
+ * toSearchText({ label: "PATH", value: "/usr/bin" }); // "path\n/usr/bin"
+ */
+function toSearchText(row: Row): string {
+  return `${row.label}\n${row.value || EMPTY_TEXT}`.toLowerCase();
+}
+
+/**
+ * Finds the platform that runs the process, from the variables that each platform sets.
+ *
+ * @returns The name of the platform and the region, each with the name of its variable. A value is `undefined` if no known variable is set.
+ *
+ * @example
+ * detectPlatform(); // { name: "Vercel", variable: "VERCEL", region: "iad1", regionVariable: "VERCEL_REGION" }
+ */
+function detectPlatform(): { name?: string; variable?: string; region?: string; regionVariable?: string } {
+  const platform = PLATFORMS.find((candidate) => process.env[candidate.variable]);
+  const regionVariable = [platform?.regionVariable, ...REGION_VARIABLES].find((variable) => variable !== undefined && process.env[variable]);
+  const region = regionVariable ? process.env[regionVariable] : undefined;
+
+  return { name: platform?.name, variable: platform?.variable, region, regionVariable };
+}
+
+/**
+ * Builds the summary: the 8 facts that a reader looks for first. Each fact links to the row with the full value.
+ *
+ * @param snapshot The system data for this request.
+ * @returns The items of the summary.
+ *
+ * @example
+ * buildSummary(snapshot)[3]; // { label: "Memory", value: "512.00 MiB", detail: "Limit of the container", href: "#memory-Memory-limit" }
+ */
+function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
+  const platform = detectPlatform();
+  const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
+  const osVersion = findRow(snapshot.os, ["ProductVersion"]);
+  const osLabel = [osName, osVersion].filter(Boolean).join(" ") || os.platform();
+  const memoryLimit = snapshot.memory.find((row) => row.label === "Memory limit");
+  const hasMemoryLimit = typeof memoryLimit?.raw === "number";
+  const cpuQuota = snapshot.container.find((row) => row.label === "CPU quota");
+  const startType = snapshot.instance.find((row) => row.label === "Start type");
+  const requestCount = snapshot.instance.find((row) => row.label === "Request count");
+
+  return [
+    { label: "Platform", value: platform.name ?? "Not detected", detail: platform.variable ? `${platform.variable} is set` : "No known platform variable is set", href: platform.variable ? `#env-${platform.variable}` : "#env" },
+    { label: "Region", value: platform.region ?? "Not available", detail: platform.regionVariable ?? "No region variable is set", href: platform.regionVariable ? `#env-${platform.regionVariable}` : "#env" },
+    { label: "Memory", value: hasMemoryLimit ? (memoryLimit?.value ?? "") : formatBytes(snapshot.memoryTotal), detail: hasMemoryLimit ? "Limit of the container" : "Total of the host, no limit", href: hasMemoryLimit ? "#memory-Memory-limit" : "#memory-Total" },
+    { label: "CPUs", value: String(snapshot.cpu.count), detail: typeof cpuQuota?.raw === "number" ? `Quota of ${cpuQuota.raw.toFixed(2)} CPU` : snapshot.cpu.model, href: typeof cpuQuota?.raw === "number" ? "#container-CPU-quota" : "#cpu" },
+    { label: "Instance", value: instance.id, detail: `${startType?.raw === "cold" ? "Cold start" : "Warm"}, request ${requestCount?.value ?? ""}`, href: "#instance-Instance-ID" },
+    { label: "Uptime", value: formatDuration(process.uptime()), detail: `Started ${new Date(instance.startedAt).toISOString().slice(11, 19)} UTC`, href: "#instance-Uptime" },
+    { label: "Node.js", value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, href: "#runtime-Node.js-version" },
+    { label: "OS", value: osLabel, detail: `${os.type()} ${os.release()}`, href: "#os" },
+  ];
+}
+
+/**
+ * Renders the full HTML page. Every value goes through `escapeHtml`, because headers and environment values can hold markup.
+ *
+ * @param sections The sections of the page.
+ * @param snapshot The system data for this request.
+ * @param view The view from the URL.
+ * @returns The HTML document.
+ *
+ * @example
+ * response.end(renderPage(buildSections(request.headers, snapshot), snapshot, readPageView(url)));
+ */
+function renderPage(sections: Section[], snapshot: SystemSnapshot, view: PageView): string {
+  const query = view.query.toLowerCase();
+  const matches = sections.map((section) => section.rows.map((row) => !query || toSearchText(row).includes(query)));
+  const rowCount = sections.reduce((sum, section) => sum + section.rows.length, 0);
+  const matchCount = matches.flat().filter(Boolean).length;
+  const countText = query ? `${formatCount(matchCount)} of ${formatCount(rowCount)}` : `${formatCount(rowCount)} rows`;
+
+  const navItems = sections.map((section, index) => {
+    const count = matches[index]?.filter(Boolean).length ?? 0;
+
+    return `<li><a href="#${section.id}" data-nav="${section.id}" data-empty="${count === 0}"><span>${section.title}</span><span class="vbg-custom-nav-count" data-nav-count>${count}</span></a></li>`;
+  });
+  const probesNav = `<li><a href="#${PROBES_SECTION_ID}" data-nav="${PROBES_SECTION_ID}"><span>Limit probes</span><span class="vbg-custom-nav-count">${LIMIT_PROBE_COUNT}</span></a></li>`;
+
+  const summary = buildSummary(snapshot).map(
+    (item) => `<div class="vbg-custom-summary-item">
+<dt>${escapeHtml(item.label)}</dt>
+<dd class="vbg-custom-summary-value vbg-custom-fit" title="${escapeHtml(item.value)}"><a href="${escapeHtml(item.href)}">${escapeHtml(item.value)}</a></dd>
+<dd class="vbg-custom-summary-detail vbg-custom-fit" title="${escapeHtml(item.detail)}">${escapeHtml(item.detail)}</dd>
+</div>`,
+  );
+
+  const viewState = view.isRedacted
+    ? `<strong>Redacted view.</strong> Secret values show as ${REDACTED}. IP addresses, hostnames, and paths still show, so read the text before you share it.`
+    : `<strong>All values show.</strong> The page hides only its own password and session cookie. Use the redacted view to share the page.`;
+  const otherView = { ...view, isRedacted: !view.isRedacted };
+  const hiddenInputs = [view.isRedacted ? `<input type="hidden" name="redact" value="1">` : "", view.collapsed.size > 0 ? `<input type="hidden" name="collapsed" value="${escapeHtml([...view.collapsed].join(","))}">` : ""].join("");
+
+  return `<!doctype html>
+<html lang="en" class="vbg-custom-page">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>System dump</title>
+${assets.head}
+<script src="${toVersionedPath(SCRIPT_PATH, String(assets.files.get(SCRIPT_PATH)?.body))}" defer></script>
+<noscript><link rel="stylesheet" href="${toVersionedPath(NOSCRIPT_CSS_PATH, NOSCRIPT_CSS)}"></noscript>
+</head>
+<body class="vbg-report">
+<a class="vbg-skip-link" href="#main">Skip to content</a>
+<header class="vbg-custom-bar">
+<a class="vbg-custom-brand vbg-mono" href="#top">sysdump</a>
+<form class="vbg-custom-filter" role="search" method="get" action="/" data-filter-form>
+${hiddenInputs}
+<label class="vbg-visually-hidden" for="filter">Filter rows in all sections</label>
+<input id="filter" name="q" type="search" value="${escapeHtml(view.query)}" placeholder="Filter rows" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="filter-count" aria-keyshortcuts="/">
+<div class="vbg-custom-filter-meta">
+<p id="filter-count" role="status" data-filter-count data-total="${rowCount}">${countText}</p>
+<button type="button" class="vbg-custom-filter-clear vbg-custom-small-button" data-variant="tertiary" data-action="clear-filter" data-needs-script${query ? "" : " hidden"}>Clear</button>
+<kbd class="vbg-custom-key-hint" title="Press / to go to the filter">/</kbd>
+</div>
+</form>
+<span class="vbg-custom-bar-spacer"></span>
+<button type="button" class="vbg-custom-jump" data-action="open-palette" data-needs-script aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K">Jump to <kbd class="vbg-custom-key-hint">⌘K</kbd></button>
+</header>
+<div class="vbg-custom-layout">
+<nav class="vbg-custom-nav" aria-label="Sections" data-nav-root>
+<ol>
+<li class="vbg-custom-nav-marker" aria-hidden="true" data-nav-marker></li>
+${navItems.join("\n")}
+${probesNav}
+</ol>
+<div class="vbg-custom-nav-help" data-needs-script>
+<p>Keyboard</p>
+<dl>
+<dt><kbd>/</kbd></dt><dd>Filter rows</dd>
+<dt><kbd>⌘K</kbd></dt><dd>Jump to a section or a row</dd>
+<dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next and previous section</dd>
+<dt><kbd>c</kbd> <kbd>r</kbd></dt><dd>Copy the value or the row in focus</dd>
+<dt><kbd>t</kbd></dt><dd>Back to top</dd>
+</dl>
+</div>
+</nav>
+<main id="main" class="vbg-custom-main">
+<section class="vbg-custom-opening" aria-labelledby="title">
+<div class="vbg-custom-opening-head">
+<h1 id="title" class="vbg-title">System dump</h1>
+<p class="vbg-meta">Collected at <time datetime="${snapshot.collectedAt}">${snapshot.collectedAt}</time> from instance <span class="vbg-mono">${instance.id}</span>. Load the page again for a new snapshot.</p>
+</div>
+<div class="vbg-custom-view" data-view="${view.isRedacted ? "redacted" : "full"}">
+<p class="vbg-custom-view-state">${viewState}</p>
+<div class="vbg-custom-view-actions">
+<a class="vbg-button" href="${escapeHtml(toViewHref(otherView, "/"))}" data-view-link>${view.isRedacted ? "Show all values" : "Show the redacted view"}</a>
+<a class="vbg-button" href="/markdown" data-action="copy-markdown" title="Copies the redacted snapshot as Markdown tables">Copy as Markdown (redacted)</a>
+<a class="vbg-button" href="${view.isRedacted ? "/json?redact=1" : "/json"}">Open as JSON</a>
+<button type="button" data-action="toggle-all" data-needs-script>Collapse all</button>
+</div>
+</div>
+<dl class="vbg-custom-summary" aria-label="Summary">
+${summary.join("\n")}
+</dl>
+</section>
+${sections.map((section, index) => renderSection(section, { matches: matches[index] ?? [], isOpen: query ? true : !view.collapsed.has(section.id), hasQuery: Boolean(query) })).join("\n")}
+${renderLimitProbes({ isOpen: !view.collapsed.has(PROBES_SECTION_ID), isHidden: Boolean(query) })}
+<p class="vbg-custom-no-match" data-no-match${query && matchCount === 0 ? "" : " hidden"}>No row matches the filter. Clear the filter to see all ${formatCount(rowCount)} rows.</p>
+</main>
+</div>
+<dialog class="vbg-custom-palette" data-palette aria-label="Jump to a section or a row">
+<div class="vbg-custom-palette-field">
+<label class="vbg-visually-hidden" for="palette-input">Find a section or a row</label>
+<input id="palette-input" type="text" placeholder="Find a section or a row" autocomplete="off" autocapitalize="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list">
+</div>
+<ul id="palette-list" class="vbg-custom-palette-list" role="listbox" aria-label="Results" data-palette-list></ul>
+<p class="vbg-custom-palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> Move</span><span><kbd>Enter</kbd> Go to the row</span><span><kbd>Esc</kbd> Close</span></p>
+</dialog>
+<button type="button" class="vbg-custom-top" data-action="top" data-top data-needs-script aria-keyshortcuts="t">Back to top</button>
+<p class="vbg-custom-toast" role="status" aria-live="polite" data-toast></p>
+</body>
+</html>
+`;
+}
+
+/** The options of `renderSection`. */
+interface RenderSectionOptions {
+  /** For each row, `true` if the row matches the filter. */
+  matches: boolean[];
+  isOpen: boolean;
+  hasQuery: boolean;
+}
+
+/**
+ * Renders one section: a heading that collapses the section, the probe panel if the section has one, and the table of the rows.
+ *
+ * @param section The section.
+ * @param options The filter result of each row, and the open state.
+ * @returns The HTML of the section.
+ *
+ * @example
+ * renderSection(section, { matches: section.rows.map(() => true), isOpen: true, hasQuery: false });
+ */
+function renderSection({ id, title, keyLabel, rows, mono, probe }: Section, { matches, isOpen, hasQuery }: RenderSectionOptions): string {
   const valueClass = mono ? "vbg-custom-value vbg-mono" : "vbg-custom-value";
   const keyClass = mono ? "vbg-custom-key vbg-mono" : "vbg-custom-key";
   const rowIds = toRowIds(id, rows);
+  const matchCount = matches.filter(Boolean).length;
+  const countText = hasQuery ? `${matchCount} of ${rows.length} rows` : `${rows.length} rows`;
 
   const body = rows
     .map((row, index) => {
       const rowId = rowIds[index] ?? "";
-      const value = renderValue(row);
+      const hidden = matches[index] ? "" : " hidden";
+      const probeValue = row.probe ? ` data-probe-value="${row.probe}"` : "";
 
-      return `<tr id="${rowId}" class="vbg-custom-row"><th scope="row" class="${keyClass}"><a href="#${rowId}" class="vbg-custom-anchor">${escapeHtml(row.label)}</a></th><td class="${valueClass}">${value}</td></tr>`;
+      return `<tr id="${rowId}" class="vbg-custom-row" data-row${hidden}><th scope="row" class="${keyClass}"><a href="#${rowId}" class="vbg-custom-anchor">${escapeHtml(row.label)}</a></th><td class="${valueClass}"${probeValue}>${renderValue(row)}</td><td class="vbg-custom-actions" data-actions></td></tr>`;
     })
     .join("\n");
 
-  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title">
-<div class="vbg-flow">
-<h2 id="${id}-title" class="vbg-heading-24"><a href="#${id}" class="vbg-custom-anchor">${title}</a></h2>
+  const panel = probe
+    ? `<div class="vbg-custom-probe" data-probe-panel>
+<p class="vbg-helper">${escapeHtml(probe.description)}</p>
+<div class="vbg-custom-probe-controls">
+<a class="vbg-button" href="${probe.route}" data-action="run-probe">${escapeHtml(probe.action)}</a>
+</div>
+<p class="vbg-custom-probe-status" role="status" data-probe-status>Not run. With no script, the button opens the JSON result.</p>
+</div>`
+    : "";
+
+  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section data-row-format="${id === "env" ? "env" : "text"}"${hasQuery && matchCount === 0 ? " hidden" : ""}>
+<details class="vbg-custom-details"${isOpen ? " open" : ""}>
+<summary>
+<h2 id="${id}-title" class="vbg-heading-24">${title}</h2>
+<span class="vbg-custom-section-count" data-section-count data-total="${rows.length}">${countText}</span>
+<a href="#${id}" class="vbg-custom-permalink" aria-label="Link to the ${title} section">#</a>
+</summary>
+<div class="vbg-custom-section-body">
+${panel}
 <div class="vbg-table-wrap">
 <table class="vbg-custom-table">
 <caption class="vbg-visually-hidden">${title}, ${rows.length} rows</caption>
-<colgroup><col class="vbg-custom-key-col"><col></colgroup>
-<thead class="vbg-visually-hidden"><tr><th scope="col">${keyLabel}</th><th scope="col">Value</th></tr></thead>
+<colgroup><col class="vbg-custom-key-col"><col class="vbg-custom-value-col"><col></colgroup>
+<thead class="vbg-visually-hidden"><tr><th scope="col">${keyLabel}</th><th scope="col">Value</th><th scope="col">Copy</th></tr></thead>
 <tbody>
 ${body}
 </tbody>
 </table>
 </div>
 </div>
+</details>
 </section>`;
 }
 
 /**
- * Renders the value of a row. An empty value and an absent value get the secondary style, so that a reader sees that the text is not data.
+ * Renders the value of a row. Text that is not data gets the secondary style, a value with an exact form shows it for the pointer,
+ * a long value shows its first lines, and a probe value stays on one line.
  *
  * @param row The row.
  * @returns The HTML of the value.
@@ -2073,8 +3204,12 @@ ${body}
  * renderValue({ label: "Total", value: "16.00 GiB", hint: "17,179,869,184 bytes" }); // '<span title="17,179,869,184 bytes">16.00 GiB</span>'
  */
 function renderValue(row: Row): string {
+  if (row.probe) {
+    return `<div class="vbg-custom-oneline vbg-custom-empty" data-value>${escapeHtml(row.value)}</div>`;
+  }
+
   if (!row.value) {
-    return `<span class="vbg-custom-empty">Empty string</span>`;
+    return `<span class="vbg-custom-empty" data-empty>${EMPTY_TEXT}</span>`;
   }
 
   if (row.isAbsent) {
@@ -2085,7 +3220,91 @@ function renderValue(row: Row): string {
     return `<span title="${escapeHtml(row.hint)}">${escapeHtml(row.value)}</span>`;
   }
 
+  if (row.value.length > LONG_VALUE_CHARACTERS) {
+    return `<div class="vbg-custom-clamp" data-value>${escapeHtml(row.value)}</div><button type="button" class="vbg-custom-more vbg-custom-small-button" data-action="expand" data-needs-script aria-expanded="false" data-label="Show all ${formatCount(row.value.length)} characters">Show all ${formatCount(row.value.length)} characters</button>`;
+  }
+
   return escapeHtml(row.value);
+}
+
+/** The options of `renderLimitProbes`. */
+interface RenderLimitProbesOptions {
+  isOpen: boolean;
+  /** `true` if a filter is on. The section has no rows, so it does not show with a filter. */
+  isHidden: boolean;
+}
+
+/**
+ * Renders the section of the limit probes. Each probe is a form, so that it also works with no script: the browser then opens the result of the route.
+ *
+ * @param options The open state of the section.
+ * @returns The HTML of the section.
+ *
+ * @example
+ * renderLimitProbes({ isOpen: true, isHidden: false });
+ */
+function renderLimitProbes({ isOpen, isHidden }: RenderLimitProbesOptions): string {
+  const id = PROBES_SECTION_ID;
+  const status = `<p class="vbg-custom-probe-status" role="status" data-probe-status>Not run</p>`;
+
+  return `<section id="${id}" class="vbg-section vbg-custom-section" aria-labelledby="${id}-title" data-section data-no-rows${isHidden ? " hidden" : ""}>
+<details class="vbg-custom-details"${isOpen ? " open" : ""}>
+<summary>
+<h2 id="${id}-title" class="vbg-heading-24">Limit probes</h2>
+<span class="vbg-custom-section-count">${LIMIT_PROBE_COUNT} probes</span>
+<a href="#${id}" class="vbg-custom-permalink" aria-label="Link to the Limit probes section">#</a>
+</summary>
+<div class="vbg-custom-section-body">
+<p class="vbg-helper">Each probe tests one limit of the platform with a real request to this server. One instance accepts ${MAX_PROBES} probes in each minute and runs ${MAX_ACTIVE_PROBES} probes at the same time.</p>
+<div class="vbg-custom-probes">
+<form class="vbg-custom-probe" method="get" action="/sleep" data-probe-form="sleep">
+<div class="vbg-custom-probe-text">
+<h3 class="vbg-heading-16">Maximum request duration</h3>
+<p class="vbg-helper">The server waits, then answers. If the platform stops the request first, the result shows after how long. Maximum ${formatCount(MAX_SLEEP_MS)} ms.</p>
+</div>
+<div class="vbg-custom-probe-controls">
+<div class="vbg-field"><label class="vbg-label" for="probe-sleep-ms">Wait</label><div class="vbg-unit-field"><input id="probe-sleep-ms" name="ms" type="number" inputmode="numeric" required min="0" max="${MAX_SLEEP_MS}" step="1" value="10000"><span class="vbg-unit-suffix">ms</span></div></div>
+<button type="submit">Run</button>
+</div>
+${status}
+</form>
+<form class="vbg-custom-probe" method="get" action="/stream" data-probe-form="stream">
+<div class="vbg-custom-probe-text">
+<h3 class="vbg-heading-16">Streaming</h3>
+<p class="vbg-helper">The server sends one chunk every 500 ms. The result shows if the chunks arrive one at a time or all at the end. Maximum ${formatCount(MAX_STREAM_MS)} ms.</p>
+</div>
+<div class="vbg-custom-probe-controls">
+<input type="hidden" name="interval" value="500">
+<div class="vbg-field"><label class="vbg-label" for="probe-stream-ms">Duration</label><div class="vbg-unit-field"><input id="probe-stream-ms" name="ms" type="number" inputmode="numeric" required min="0" max="${MAX_STREAM_MS}" step="1" value="5000"><span class="vbg-unit-suffix">ms</span></div></div>
+<button type="submit">Run</button>
+</div>
+${status}
+</form>
+<form class="vbg-custom-probe" method="get" action="/size" data-probe-form="size">
+<div class="vbg-custom-probe-text">
+<h3 class="vbg-heading-16">Maximum response size</h3>
+<p class="vbg-helper">The server sends a body of the requested size. The result shows how many bytes arrive. Maximum ${formatCount(MAX_SIZE_BYTES)} bytes (${formatBytes(MAX_SIZE_BYTES)}).</p>
+</div>
+<div class="vbg-custom-probe-controls">
+<div class="vbg-field"><label class="vbg-label" for="probe-size-bytes">Size</label><div class="vbg-unit-field"><input id="probe-size-bytes" name="bytes" type="number" inputmode="numeric" required min="0" max="${MAX_SIZE_BYTES}" step="1" value="5000000"><span class="vbg-unit-suffix">bytes</span></div></div>
+<button type="submit">Run</button>
+</div>
+${status}
+</form>
+<form class="vbg-custom-probe" data-probe-form="ws" data-needs-script>
+<div class="vbg-custom-probe-text">
+<h3 class="vbg-heading-16">WebSocket upgrade</h3>
+<p class="vbg-helper">The page opens a WebSocket to <span class="vbg-mono">${WEBSOCKET_PATH}</span> and sends 3 messages, which the server sends back. The connection closes after ${MAX_WEBSOCKET_MS / 1000} s or ${MAX_WEBSOCKET_MESSAGES} messages.</p>
+</div>
+<div class="vbg-custom-probe-controls">
+<button type="submit">Run</button>
+</div>
+${status}
+</form>
+</div>
+</div>
+</details>
+</section>`;
 }
 
 function findRow(rows: Row[], labels: string[]): string | undefined {
@@ -2119,6 +3338,992 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => HTML_ESCAPES[character] ?? character);
 }
 
+// Browser script
+//
+// The functions below run in the browser, not in the server. The server sends their source text as /app.js,
+// so each function uses only browser APIs and the other `client` functions. TypeScript examines them with the server code.
+
+/**
+ * Starts each part of the browser script. The page works with no script: the script adds the filter while typing,
+ * the mark of the section in view, the jump dialog, the copy controls, and the probe results in the page.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientStart();
+ */
+function clientStart(): void {
+  // Show the content when the fonts are ready. The stylesheet hides the content until then.
+  Promise.all(["1em Geist", "1em 'Geist Mono'"].map((font) => document.fonts.load(font))).finally(() => (document.documentElement.dataset.fonts = "ready"));
+
+  clientFilter();
+  clientSections();
+  clientNavigation();
+  clientPalette();
+  clientCopyControls();
+  clientLongValues();
+  clientProbes();
+  clientKeyboard();
+}
+
+/**
+ * Shows a short message at the bottom of the page, to confirm an action. A screen reader reads the message.
+ *
+ * @param message The message.
+ * @returns Nothing.
+ *
+ * @example
+ * clientToast("Copied the value of PATH");
+ */
+function clientToast(message: string): void {
+  const toast = document.querySelector<HTMLElement>("[data-toast]");
+
+  if (!toast) {
+    return;
+  }
+
+  toast.textContent = message;
+  toast.dataset.visible = "true";
+  window.clearTimeout(Number(toast.dataset.timer));
+  toast.dataset.timer = String(window.setTimeout(() => (toast.dataset.visible = "false"), 2000));
+}
+
+/**
+ * Copies a text to the clipboard and confirms it. On plain HTTP the clipboard API is absent, so the function then uses a hidden text field.
+ *
+ * @param text The text to copy.
+ * @param message The message that confirms the copy.
+ * @returns A promise that resolves after the copy.
+ *
+ * @example
+ * await clientCopy("/usr/bin", "Copied the value of PATH");
+ */
+async function clientCopy(text: string, message: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    clientToast(message);
+  } catch {
+    const field = document.createElement("textarea");
+
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    document.body.append(field);
+    field.select();
+
+    const isCopied = document.execCommand("copy");
+
+    field.remove();
+    clientToast(isCopied ? message : "Cannot copy: the browser refused access to the clipboard");
+  }
+}
+
+/**
+ * Reads the key and the value of a row from the page.
+ *
+ * @param row The table row.
+ * @returns The key, and the full value also when the page shows only its first lines. An empty value gives an empty text.
+ *
+ * @example
+ * const { key, value } = clientReadRow(row); // { key: "PATH", value: "/usr/bin" }
+ */
+function clientReadRow(row: HTMLTableRowElement): { key: string; value: string } {
+  const [keyCell, valueCell] = row.cells;
+  const holder = valueCell?.querySelector("[data-value]") ?? valueCell;
+  const isEmpty = valueCell?.querySelector("[data-empty]") !== null;
+
+  return { key: keyCell?.textContent ?? "", value: isEmpty ? "" : (holder?.textContent ?? "") };
+}
+
+/**
+ * Writes the view of the page to the URL, so that a copy of the URL gives the same filter and the same collapsed sections.
+ * The link to the other view (redacted or not) gets the same state.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientSyncUrl(); // The URL becomes /?q=memory&collapsed=env
+ */
+function clientSyncUrl(): void {
+  const url = new URL(window.location.href);
+  const query = document.querySelector<HTMLInputElement>("#filter")?.value.trim() ?? "";
+  const sections = [...document.querySelectorAll<HTMLElement>("[data-section]")];
+
+  // During a filter each section with a match is open, so the state from before the filter is the state to keep.
+  const collapsed = sections.filter((section) => (query ? section.dataset.wasOpen === "false" : !section.querySelector("details")?.open)).map((section) => section.id);
+
+  url.searchParams.delete("q");
+  url.searchParams.delete("collapsed");
+
+  if (query) {
+    url.searchParams.set("q", query);
+  }
+
+  if (collapsed.length > 0) {
+    url.searchParams.set("collapsed", collapsed.join(","));
+  }
+
+  // If the filter or a closed section hides the target of the hash, remove the hash, so that a reload does not bring the target back.
+  const hashTarget = url.hash ? document.getElementById(decodeURIComponent(url.hash.slice(1))) : null;
+
+  if (hashTarget && !clientIsShown(hashTarget)) {
+    url.hash = "";
+  }
+
+  window.history.replaceState(null, "", url);
+
+  const viewLink = document.querySelector<HTMLAnchorElement>("[data-view-link]");
+
+  if (viewLink) {
+    const other = new URL(url);
+
+    other.hash = "";
+    other.searchParams.delete("redact");
+
+    if (!url.searchParams.has("redact")) {
+      other.searchParams.set("redact", "1");
+    }
+
+    viewLink.href = other.href;
+  }
+}
+
+/**
+ * Makes the filter field show only the rows that have the typed text, in each section, while the reader types.
+ * The match count, the count of each section, and the counts in the navigation follow the filter.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientFilter();
+ */
+function clientFilter(): void {
+  const input = document.querySelector<HTMLInputElement>("#filter");
+  const count = document.querySelector<HTMLElement>("[data-filter-count]");
+  const clear = document.querySelector<HTMLElement>('[data-action="clear-filter"]');
+  const noMatch = document.querySelector<HTMLElement>("[data-no-match]");
+  const sections = [...document.querySelectorAll<HTMLElement>("[data-section]")];
+
+  if (!input || !count) {
+    return;
+  }
+
+  const total = Number(count.dataset.total);
+
+  const apply = () => {
+    const query = input.value.trim().toLowerCase();
+    const wasFiltering = input.dataset.filtering === "true";
+    let matchCount = 0;
+
+    sections.forEach((section) => {
+      const details = section.querySelector("details");
+      const rows = [...section.querySelectorAll<HTMLTableRowElement>("tr[data-row]")];
+      const navLink = document.querySelector<HTMLElement>(`[data-nav="${section.id}"]`);
+
+      // Keep the open state from before the filter, because the filter opens each section with a match.
+      if (query && !wasFiltering) {
+        section.dataset.wasOpen = String(details?.open ?? true);
+      }
+
+      const matches = rows.filter((row) => {
+        const { key, value } = clientReadRow(row);
+        const isMatch = !query || `${key}\n${value || "empty string"}`.toLowerCase().includes(query);
+
+        row.hidden = !isMatch;
+
+        return isMatch;
+      }).length;
+
+      matchCount += matches;
+      section.hidden = Boolean(query) && matches === 0;
+
+      if (details && query) {
+        details.open = true;
+      }
+
+      if (details && !query && wasFiltering) {
+        details.open = section.dataset.wasOpen !== "false";
+      }
+
+      const sectionCount = section.querySelector<HTMLElement>("[data-section-count]");
+
+      if (sectionCount) {
+        sectionCount.textContent = query ? `${matches} of ${rows.length} rows` : `${rows.length} rows`;
+      }
+
+      const navCount = navLink?.querySelector("[data-nav-count]");
+
+      if (navLink && navCount) {
+        navCount.textContent = String(matches);
+        navLink.dataset.empty = String(matches === 0);
+      }
+    });
+
+    input.dataset.filtering = String(Boolean(query));
+    count.textContent = query ? `${matchCount.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}` : `${total.toLocaleString("en-US")} rows`;
+
+    if (clear) {
+      clear.hidden = !query;
+    }
+
+    if (noMatch) {
+      noMatch.hidden = !query || matchCount > 0;
+    }
+
+    clientSyncUrl();
+    window.dispatchEvent(new Event("scroll"));
+  };
+
+  input.dataset.filtering = String(Boolean(input.value.trim()));
+  input.addEventListener("input", apply);
+  input.form?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    apply();
+  });
+  clear?.addEventListener("click", () => {
+    input.value = "";
+    apply();
+    input.focus();
+  });
+}
+
+/**
+ * Shows a row or a section that a link points to: removes a filter that hides it, and opens its section.
+ *
+ * @param id The element ID of a row or a section.
+ * @returns The element, or `null` if the page has no such element.
+ *
+ * @example
+ * clientReveal("env-PATH");
+ */
+function clientReveal(id: string): HTMLElement | null {
+  const target = document.getElementById(id);
+
+  if (!target) {
+    return null;
+  }
+
+  const isHidden = target.hidden || target.closest<HTMLElement>("[data-section]")?.hidden;
+
+  if (isHidden) {
+    document.querySelector<HTMLElement>('[data-action="clear-filter"]')?.click();
+  }
+
+  const details = target.closest("details");
+  const isInClosedSection = details !== null && !details.open;
+
+  if (isInClosedSection) {
+    details.open = true;
+    clientScrollWhenShown(target, 30);
+  }
+
+  return target;
+}
+
+/**
+ * Reports if the filter and the collapsed sections let an element show.
+ *
+ * @param element A row or a section.
+ * @returns `true` if the element is not behind the filter and not in a closed section.
+ *
+ * @example
+ * clientIsShown(row); // false for a row in a collapsed section
+ */
+function clientIsShown(element: HTMLElement): boolean {
+  const isBehindFilter = element.hidden || element.closest<HTMLElement>("[data-section]")?.hidden === true;
+  const isInClosedSection = element.closest("details")?.open === false;
+
+  return !isBehindFilter && !isInClosedSection;
+}
+
+/**
+ * Scrolls to an element in a section that opened a moment ago. The browser shows the content of a section some frames
+ * after the section opens, and it cannot scroll to the element before that.
+ *
+ * @param target The element.
+ * @param frames The maximum number of frames to wait.
+ * @returns Nothing.
+ *
+ * @example
+ * clientScrollWhenShown(row, 30);
+ */
+function clientScrollWhenShown(target: HTMLElement, frames: number): void {
+  if (target.checkVisibility() || frames === 0) {
+    target.scrollIntoView();
+    return;
+  }
+
+  window.requestAnimationFrame(() => clientScrollWhenShown(target, frames - 1));
+}
+
+/**
+ * Moves the page to a short distance from a target with no motion, so that the smooth scroll that follows is short.
+ * The browser uses more than 1 second for a smooth scroll across some thousand pixels, which is too slow for a jump.
+ *
+ * @param target The element that the page scrolls to next, or `null` for the top of the page.
+ * @returns Nothing.
+ *
+ * @example
+ * clientScrollNear(document.getElementById("memory"));
+ */
+function clientScrollNear(target: Element | null): void {
+  const padding = Number.parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop);
+  const distance = target ? target.getBoundingClientRect().top - padding : -window.scrollY;
+  const smoothDistance = 400;
+
+  if (Math.abs(distance) > smoothDistance) {
+    window.scrollBy({ top: distance - Math.sign(distance) * smoothDistance, behavior: "instant" });
+  }
+}
+
+/**
+ * Goes to a row or a section: shows it, scrolls to it, and moves the keyboard focus to it.
+ *
+ * @param id The element ID of a row or a section.
+ * @returns Nothing.
+ *
+ * @example
+ * clientGoTo("memory-Memory-limit");
+ */
+function clientGoTo(id: string): void {
+  const target = clientReveal(id);
+
+  if (!target) {
+    return;
+  }
+
+  clientScrollNear(target);
+
+  if (window.location.hash === `#${id}`) {
+    target.scrollIntoView();
+  } else {
+    window.location.hash = id;
+  }
+
+  // The focus goes to the link of the row or to the heading of the section, so that the next key acts on it.
+  target.querySelector<HTMLElement>("a, summary")?.focus({ preventScroll: true });
+}
+
+/**
+ * Keeps the collapsed sections in the URL, makes the control that collapses or expands all sections, and shows the target of the URL hash.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientSections();
+ */
+function clientSections(): void {
+  const all = [...document.querySelectorAll<HTMLDetailsElement>("[data-section] > details")];
+  const toggleAll = document.querySelector<HTMLElement>('[data-action="toggle-all"]');
+  const label = () => {
+    if (toggleAll) {
+      toggleAll.textContent = all.some((details) => details.open) ? "Collapse all" : "Expand all";
+    }
+  };
+
+  all.forEach((details) =>
+    details.addEventListener("toggle", () => {
+      label();
+      clientSyncUrl();
+      window.dispatchEvent(new Event("scroll"));
+    }),
+  );
+
+  toggleAll?.addEventListener("click", () => {
+    const isOpen = !all.some((details) => details.open);
+
+    all.forEach((details) => (details.open = isOpen));
+  });
+
+  const showHashTarget = () => {
+    const id = decodeURIComponent(window.location.hash.slice(1));
+    const element = document.getElementById(id);
+    const wasShown = element !== null && clientIsShown(element);
+    const target = id ? clientReveal(id) : null;
+
+    // The browser cannot scroll to a row behind the filter or in a section that opens now, so scroll again when the row shows.
+    if (target && (!wasShown || !target.checkVisibility())) {
+      clientScrollWhenShown(target, 30);
+    }
+  };
+
+  window.addEventListener("hashchange", showHashTarget);
+  label();
+  showHashTarget();
+}
+
+/**
+ * Marks the section in view in the navigation while the page scrolls, and shows the control that goes back to the top.
+ * If the navigation is longer than its box, the function also scrolls the navigation to the marked section.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientNavigation();
+ */
+function clientNavigation(): void {
+  const nav = document.querySelector<HTMLElement>("[data-nav-root]");
+  const marker = document.querySelector<HTMLElement>("[data-nav-marker]");
+  const top = document.querySelector<HTMLElement>("[data-top]");
+  const links = [...document.querySelectorAll<HTMLAnchorElement>("[data-nav]")];
+  let isQueued = false;
+
+  if (!nav || !marker) {
+    return;
+  }
+
+  const update = () => {
+    isQueued = false;
+
+    // A section is in view when its top is above the line below the sticky bar.
+    const line = Number.parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) + 2;
+    const shown = links.filter((link) => document.getElementById(link.dataset.nav ?? "")?.getClientRects().length);
+    const passed = shown.filter((link) => (document.getElementById(link.dataset.nav ?? "")?.getBoundingClientRect().top ?? Infinity) <= line);
+    const isAtEnd = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+    const active = isAtEnd && window.scrollY > 0 ? shown.at(-1) : passed.at(-1);
+    const previous = links.find((link) => link.getAttribute("aria-current") === "true");
+
+    if (top) {
+      top.dataset.visible = String(window.scrollY > window.innerHeight * 0.6);
+    }
+
+    if (previous !== active) {
+      previous?.removeAttribute("aria-current");
+      active?.setAttribute("aria-current", "true");
+    }
+
+    marker.style.setProperty("--sysdump-marker-opacity", active ? "1" : "0");
+
+    if (!active) {
+      return;
+    }
+
+    marker.style.setProperty("--sysdump-marker-x", `${active.offsetLeft}px`);
+    marker.style.setProperty("--sysdump-marker-y", `${active.offsetTop}px`);
+    marker.style.setProperty("--sysdump-marker-width", `${active.offsetWidth}px`);
+    marker.style.setProperty("--sysdump-marker-height", `${active.offsetHeight}px`);
+
+    // The navigation scrolls as a row on a narrow screen, and as a column on a screen that is not as high as the list.
+    const isScrollable = nav.scrollWidth > nav.clientWidth || nav.scrollHeight > nav.clientHeight;
+
+    if (isScrollable && previous !== active) {
+      nav.scrollTo({ left: active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2, top: active.offsetTop - (nav.clientHeight - active.offsetHeight) / 2 });
+    }
+  };
+
+  const queue = () => {
+    if (!isQueued) {
+      isQueued = true;
+      window.requestAnimationFrame(update);
+    }
+  };
+
+  window.addEventListener("scroll", queue, { passive: true });
+  window.addEventListener("resize", queue);
+  top?.addEventListener("click", () => {
+    clientScrollNear(null);
+    window.scrollTo({ top: 0 });
+  });
+
+  // Make the jump of each link in the page short, before the browser scrolls to the target of the link.
+  document.addEventListener("click", (event) => {
+    const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a[href^="#"]') : null;
+    const id = link ? decodeURIComponent(link.hash.slice(1)) : "";
+    const target = document.getElementById(id);
+
+    if (id === "top" || target) {
+      clientScrollNear(target);
+    }
+  });
+  update();
+}
+
+/**
+ * Makes the jump dialog: a search field that finds a section or a row by its name or its value, and goes to it.
+ * With no text, the list shows the sections.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientPalette();
+ */
+function clientPalette(): void {
+  const dialog = document.querySelector<HTMLDialogElement>("[data-palette]");
+  const list = document.querySelector<HTMLElement>("[data-palette-list]");
+  const input = dialog?.querySelector<HTMLInputElement>("input");
+  const opener = document.querySelector<HTMLElement>('[data-action="open-palette"]');
+  const maxResults = 40;
+  let selected = 0;
+
+  if (!dialog || !list || !input) {
+    return;
+  }
+
+  // Show the key of the platform: Command on a Mac, Control on the other platforms.
+  if (!/Mac|iPhone|iPad/.test(navigator.platform)) {
+    document.querySelectorAll("kbd").forEach((key) => (key.textContent = key.textContent?.replace("⌘", "Ctrl ") ?? ""));
+  }
+
+  const select = (index: number) => {
+    const options = [...list.querySelectorAll<HTMLElement>("[role=option]")];
+
+    selected = Math.max(0, Math.min(index, options.length - 1));
+    options.forEach((option, position) => option.setAttribute("aria-selected", String(position === selected)));
+    options[selected]?.scrollIntoView({ block: "nearest" });
+    input.setAttribute("aria-activedescendant", options[selected]?.id ?? "");
+  };
+
+  const render = () => {
+    const terms = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const first = terms.join(" ");
+    const sections = [...document.querySelectorAll<HTMLElement>("[data-section]")];
+
+    const entries = sections.flatMap((section) => {
+      const title = section.querySelector("h2")?.textContent ?? "";
+      const rows = [...section.querySelectorAll<HTMLTableRowElement>("tr[data-row]")].map((row) => ({ id: row.id, title, isSection: false, ...clientReadRow(row) }));
+
+      return [{ id: section.id, title, isSection: true, key: title, value: `${rows.length} rows` }, ...rows];
+    });
+
+    const results = entries
+      .filter((entry) => (terms.length === 0 ? entry.isSection : terms.every((term) => `${entry.title} ${entry.key} ${entry.value}`.toLowerCase().includes(term))))
+      .map((entry) => {
+        const key = entry.key.toLowerCase();
+        const rank = key === first ? 0 : key.startsWith(first) ? 1 : key.includes(first) ? 2 : 3;
+
+        return { entry, rank: entry.isSection ? rank - 0.5 : rank };
+      })
+      .sort((a, b) => a.rank - b.rank)
+      .slice(0, maxResults);
+
+    list.replaceChildren(
+      ...results.map(({ entry }, index) => {
+        const option = document.createElement("li");
+        const key = document.createElement("span");
+        const meta = document.createElement("span");
+        const value = document.createElement("span");
+
+        option.id = `palette-option-${index}`;
+        option.className = "vbg-custom-palette-option";
+        option.setAttribute("role", "option");
+        option.dataset.target = entry.id;
+        key.textContent = entry.key;
+        key.className = "vbg-custom-fit";
+        meta.textContent = entry.isSection ? "Section" : entry.title;
+        meta.className = "vbg-custom-palette-meta";
+        value.textContent = entry.value.slice(0, 200);
+        value.className = "vbg-custom-palette-value vbg-custom-fit";
+        option.append(key, meta, value);
+
+        return option;
+      }),
+    );
+
+    if (results.length === 0) {
+      const empty = document.createElement("li");
+
+      empty.className = "vbg-custom-palette-option vbg-custom-palette-meta";
+      empty.textContent = "No section and no row has this text.";
+      list.append(empty);
+    }
+
+    select(0);
+  };
+
+  const go = (option: Element | null | undefined) => {
+    const id = option instanceof HTMLElement ? option.dataset.target : undefined;
+
+    if (id) {
+      dialog.close();
+      clientGoTo(id);
+    }
+  };
+
+  opener?.addEventListener("click", () => {
+    input.value = "";
+    render();
+    dialog.showModal();
+  });
+  input.addEventListener("input", render);
+  input.addEventListener("keydown", (event) => {
+    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+
+    if (step !== 0) {
+      event.preventDefault();
+      select(selected + step);
+    }
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      go(list.querySelector('[aria-selected="true"]'));
+    }
+  });
+  list.addEventListener("click", (event) => go(event.target instanceof Element ? event.target.closest("[role=option]") : null));
+
+  // A click on the backdrop is a click on the dialog element itself, because the content covers the box of the dialog.
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) {
+      dialog.close();
+    }
+  });
+}
+
+/**
+ * Adds the copy controls to each row, and makes the control that copies the redacted snapshot as Markdown.
+ * The controls are not in the tab order, because 2 more stops for each row make the keyboard path too long. The keys `c` and `r` copy the row in focus.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientCopyControls();
+ */
+function clientCopyControls(): void {
+  document.querySelectorAll<HTMLElement>("[data-actions]").forEach((cell) => {
+    const buttons = [
+      ["value", "Copy value", "Copy the value. With the focus in the row, press c"],
+      ["row", "Copy row", "Copy the key and the value. With the focus in the row, press r"],
+    ].map(([kind = "", text = "", title = ""]) => {
+      const button = document.createElement("button");
+
+      button.type = "button";
+      button.className = "vbg-custom-copy vbg-custom-small-button";
+      button.dataset.copy = kind;
+      button.textContent = text;
+      button.title = title;
+      button.tabIndex = -1;
+
+      return button;
+    });
+
+    cell.append(...buttons);
+  });
+
+  document.addEventListener("click", async (event) => {
+    const element = event.target instanceof Element ? event.target : null;
+    const button = element?.closest<HTMLElement>("[data-copy]");
+    const row = button?.closest<HTMLTableRowElement>("tr[data-row]");
+
+    if (button && row) {
+      const { key, value } = clientReadRow(row);
+      const isEnv = row.closest<HTMLElement>("[data-section]")?.dataset.rowFormat === "env";
+      const isRowCopy = button.dataset.copy === "row";
+
+      await clientCopy(isRowCopy ? `${key}${isEnv ? "=" : ": "}${value}` : value, isRowCopy ? `Copied the row ${key}` : `Copied the value of ${key}`);
+      button.dataset.copied = "true";
+      window.setTimeout(() => (button.dataset.copied = "false"), 1200);
+    }
+
+    const markdown = element?.closest<HTMLAnchorElement>('[data-action="copy-markdown"]');
+
+    if (markdown) {
+      event.preventDefault();
+
+      try {
+        const response = await fetch(markdown.href);
+        const text = await response.text();
+
+        if (!response.ok) {
+          throw new Error(String(response.status));
+        }
+
+        await clientCopy(text, `Copied the redacted snapshot as Markdown, ${text.length.toLocaleString("en-US")} characters`);
+      } catch {
+        // If the request fails, open the Markdown text, so that the reader can copy it by hand.
+        window.location.href = markdown.href;
+      }
+    }
+  });
+}
+
+/**
+ * Makes the control below a long value show the full value, and then the first lines again.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientLongValues();
+ */
+function clientLongValues(): void {
+  document.addEventListener("click", (event) => {
+    const button = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-action="expand"]') : null;
+    const value = button?.previousElementSibling;
+
+    if (!button || !(value instanceof HTMLElement)) {
+      return;
+    }
+
+    const isOpen = value.dataset.open !== "true";
+
+    value.dataset.open = String(isOpen);
+    button.setAttribute("aria-expanded", String(isOpen));
+    button.textContent = isOpen ? "Show less" : (button.dataset.label ?? "Show all");
+  });
+}
+
+/**
+ * Runs one limit probe from the browser and measures the result.
+ *
+ * @param kind The probe: `sleep`, `stream`, `size`, or `ws`.
+ * @param form The form of the probe, which holds the value of the request.
+ * @param onProgress Gets a text while the probe runs.
+ * @returns A promise of the result text. The text starts with "Pass" or "Fail", or with "Streamed" or "Buffered" for the stream probe.
+ *
+ * @example
+ * const text = await clientRunProbe("sleep", form, (progress) => console.log(progress));
+ */
+async function clientRunProbe(kind: string, form: HTMLFormElement, onProgress: (text: string) => void): Promise<string> {
+  const start = performance.now();
+  const elapsed = () => Math.round(performance.now() - start);
+  const count = (value: number) => value.toLocaleString("en-US");
+  const query = new URLSearchParams();
+
+  new FormData(form).forEach((value, name) => query.set(name, String(value)));
+
+  if (kind === "ws") {
+    return new Promise((resolve) => {
+      const socket = new WebSocket(`${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
+      const trips: number[] = [];
+      let sentAt = 0;
+      let openedAfter = 0;
+
+      socket.addEventListener("open", () => {
+        openedAfter = elapsed();
+        sentAt = performance.now();
+        socket.send("sysdump probe");
+      });
+      socket.addEventListener("message", () => {
+        trips.push(performance.now() - sentAt);
+
+        if (trips.length === 3) {
+          socket.close();
+          return;
+        }
+
+        sentAt = performance.now();
+        socket.send("sysdump probe");
+      });
+      socket.addEventListener("close", (event) => {
+        const fastest = Math.min(...trips);
+
+        resolve(
+          trips.length === 3
+            ? `Pass: the upgrade took ${count(openedAfter)} ms, and the fastest of 3 messages came back in ${fastest.toFixed(1)} ms. The platform permits WebSocket connections to this server.`
+            : `Fail after ${count(elapsed())} ms: the connection closed with code ${event.code} after ${trips.length} of 3 messages. The platform, a proxy, or the probe limit refused the upgrade.`,
+        );
+      });
+    });
+  }
+
+  const timer = window.setInterval(() => onProgress(`Running: ${(elapsed() / 1000).toFixed(1)} s`), 200);
+
+  try {
+    const response = await fetch(`${form.action}?${query}`);
+
+    if (response.status === 429) {
+      return `Fail: the probe limit is full. Try again in ${response.headers.get("retry-after") ?? "60"} s.`;
+    }
+
+    if (!response.ok || !response.body) {
+      return `Fail after ${count(elapsed())} ms: the answer has status ${response.status}. The platform stopped the request, or the value is not in the limits.`;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const arrivals: number[] = [];
+    let bytes = 0;
+    let text = "";
+
+    // Read the body chunk by chunk, to count the bytes and to record when each chunk arrives.
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      arrivals.push(elapsed());
+      bytes += chunk.value.length;
+
+      if (kind !== "size") {
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+    }
+
+    if (kind === "sleep") {
+      return `Pass: the server answered after ${count(JSON.parse(text).sleptMs)} ms. The platform permits a request of this duration.`;
+    }
+
+    if (kind === "size") {
+      const expected = Number(response.headers.get("content-length") ?? query.get("bytes"));
+
+      return bytes === expected
+        ? `Pass: ${count(bytes)} bytes arrived in ${count(elapsed())} ms. The platform permits a response of this size.`
+        : `Fail: ${count(bytes)} of ${count(expected)} bytes arrived in ${count(elapsed())} ms.`;
+    }
+
+    const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const sentOver = lines.at(-1)?.elapsedMs ?? 0;
+    const arrivedOver = (arrivals.at(-1) ?? 0) - (arrivals[0] ?? 0);
+    const isComplete = lines.length === lines[0]?.of;
+
+    // If the chunks arrive in less than half of the time that the server used to send them, something held them back.
+    const isStreamed = arrivedOver >= sentOver / 2;
+
+    if (!isComplete) {
+      return `Fail after ${count(elapsed())} ms: ${lines.length} of ${lines[0]?.of ?? "?"} chunks arrived, then the connection closed.`;
+    }
+
+    return isStreamed
+      ? `Streamed: ${lines.length} chunks arrived over ${count(arrivedOver)} ms, and the server sent them over ${count(sentOver)} ms. The platform does not hold the response.`
+      : `Buffered: ${lines.length} chunks arrived in ${count(arrivedOver)} ms, but the server sent them over ${count(sentOver)} ms. The platform or a proxy holds the response until the end.`;
+  } catch {
+    return `Fail after ${count(elapsed())} ms: the connection closed with no complete answer. The platform or a proxy stopped the request.`;
+  } finally {
+    window.clearInterval(timer);
+  }
+}
+
+/**
+ * Makes the probe controls show their result in the page. The space of each result is in the page from the start,
+ * so a result that arrives later moves no content.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientProbes();
+ */
+function clientProbes(): void {
+  const setStatus = (status: Element | null | undefined, state: string, text: string) => {
+    if (status instanceof HTMLElement) {
+      status.dataset.state = state;
+      status.textContent = text;
+      status.title = text;
+    }
+  };
+
+  // The outbound probes: one request to the server, which gives one text for each probe row of the section.
+  document.querySelectorAll<HTMLAnchorElement>('[data-action="run-probe"]').forEach((link) => {
+    const status = link.closest("[data-probe-panel]")?.querySelector("[data-probe-status]");
+    const section = link.closest("[data-section]");
+
+    setStatus(status, "idle", "Not run");
+    link.setAttribute("role", "button");
+    link.addEventListener("click", async (event) => {
+      event.preventDefault();
+
+      if (link.getAttribute("aria-disabled") === "true") {
+        return;
+      }
+
+      link.setAttribute("aria-disabled", "true");
+      setStatus(status, "running", "Running. Each request has a timeout of 3 s.");
+
+      try {
+        const response = await fetch(link.href);
+
+        if (!response.ok) {
+          const isLimit = response.status === 429;
+
+          setStatus(status, "fail", isLimit ? `Fail: the probe limit is full. Try again in ${response.headers.get("retry-after") ?? "60"} s.` : `Fail: the answer has status ${response.status}.`);
+          return;
+        }
+
+        const body = await response.json();
+
+        Object.entries<string>(body.rows).forEach(([name, text]) => {
+          const value = section?.querySelector<HTMLElement>(`[data-probe-value="${name}"] [data-value]`);
+
+          if (value) {
+            value.textContent = text;
+            value.title = text;
+            value.classList.remove("vbg-custom-empty");
+          }
+        });
+        setStatus(status, "pass", `Done at ${new Date().toLocaleTimeString()}. The rows below show the result. Run the probe again for a new result.`);
+      } catch {
+        setStatus(status, "fail", "Fail: the server did not answer.");
+      } finally {
+        link.removeAttribute("aria-disabled");
+      }
+    });
+  });
+
+  // The limit probes: the browser measures the answer of the route.
+  document.querySelectorAll<HTMLFormElement>("[data-probe-form]").forEach((form) => {
+    const status = form.querySelector("[data-probe-status]");
+    const button = form.querySelector<HTMLButtonElement>("button[type=submit]");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+
+      if (!button || button.disabled) {
+        return;
+      }
+
+      button.disabled = true;
+      setStatus(status, "running", "Running");
+
+      const text = await clientRunProbe(form.dataset.probeForm ?? "", form, (progress) => setStatus(status, "running", progress));
+
+      setStatus(status, text.startsWith("Fail") ? "fail" : "pass", text);
+      button.disabled = false;
+    });
+  });
+}
+
+/**
+ * Adds the keyboard shortcuts: `/` for the filter, Command or Control with `k` for the jump dialog, `j` and `k` for the next and the previous section,
+ * `c` and `r` to copy the row in focus, `t` for the top, and Escape to clear the filter.
+ *
+ * @returns Nothing.
+ *
+ * @example
+ * clientKeyboard();
+ */
+function clientKeyboard(): void {
+  const filter = document.querySelector<HTMLInputElement>("#filter");
+
+  document.addEventListener("keydown", (event) => {
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const isDialogOpen = document.querySelector("dialog[open]") !== null;
+    const isTyping = target !== null && (target.matches("input, textarea, select") || target.isContentEditable);
+    const isJumpKey = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k";
+
+    if (isJumpKey && !isDialogOpen) {
+      event.preventDefault();
+      document.querySelector<HTMLElement>('[data-action="open-palette"]')?.click();
+      return;
+    }
+
+    if (event.key === "Escape" && target === filter && filter) {
+      document.querySelector<HTMLElement>('[data-action="clear-filter"]')?.click();
+      filter.blur();
+      return;
+    }
+
+    if (isDialogOpen || isTyping || event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+
+    if (event.key === "/") {
+      event.preventDefault();
+      filter?.focus();
+      filter?.select();
+    }
+
+    if (event.key === "t") {
+      document.querySelector<HTMLElement>("[data-top]")?.click();
+    }
+
+    if (event.key === "j" || event.key === "k") {
+      const links = [...document.querySelectorAll<HTMLElement>("[data-nav]")].filter((link) => document.getElementById(link.dataset.nav ?? "")?.getClientRects().length);
+      const current = links.findIndex((link) => link.getAttribute("aria-current") === "true");
+      const next = links[Math.max(0, Math.min(current + (event.key === "j" ? 1 : -1), links.length - 1))];
+
+      clientGoTo(next?.dataset.nav ?? "");
+    }
+
+    if (event.key === "c" || event.key === "r") {
+      target?.closest("tr[data-row]")?.querySelector<HTMLElement>(`[data-copy="${event.key === "c" ? "value" : "row"}"]`)?.click();
+    }
+  });
+}
+
 // System data collection
 
 /** A value that JSON can hold. */
@@ -2137,6 +4342,8 @@ interface Row {
   hint?: string;
   /** `true` if the host does not have the source of the value. `value` then gives the reason. */
   isAbsent?: boolean;
+  /** The name of the probe result that fills the row. The row has no data until the reader runs the probe, so the JSON and the Markdown output leave it out. */
+  probe?: string;
 }
 
 /** All system data that one request collects. */
@@ -2251,7 +4458,7 @@ function bytesRow(label: string, bytes: number): Row {
  * @returns The row.
  *
  * @example
- * durationRow("Uptime", 3725.4); // { label: "Uptime", value: "0d 1h 2m 5s", raw: 3725.4, hint: "3,725.4 seconds" }
+ * durationRow("Uptime", 3725.4); // { label: "Uptime", value: "1h 2m 5s", raw: 3725.4, hint: "3,725.4 seconds" }
  */
 function durationRow(label: string, seconds: number): Row {
   return { label, value: formatDuration(seconds), raw: seconds, hint: `${formatCount(seconds)} seconds` };
@@ -3059,11 +5266,19 @@ async function canExecute(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Formats a duration with days, hours, minutes, and seconds. The text starts at the first unit that is not 0.
+ *
+ * @param seconds The duration in seconds.
+ * @returns The formatted duration.
+ *
+ * @example
+ * formatDuration(3725.4); // "1h 2m 5s"
+ * formatDuration(8); // "8s"
+ */
 function formatDuration(seconds: number): string {
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const rest = Math.floor(seconds % 60);
+  const parts = [`${Math.floor(seconds / 86400)}d`, `${Math.floor((seconds % 86400) / 3600)}h`, `${Math.floor((seconds % 3600) / 60)}m`, `${Math.floor(seconds % 60)}s`];
+  const first = parts.findIndex((part) => !part.startsWith("0"));
 
-  return `${days}d ${hours}h ${minutes}m ${rest}s`;
+  return parts.slice(first === -1 ? parts.length - 1 : first).join(" ");
 }

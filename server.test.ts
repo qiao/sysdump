@@ -78,7 +78,11 @@ async function findFreePort(): Promise<number> {
 async function startServer({ args = [], env = {} }: StartServerOptions): Promise<TestServer> {
   const port = await findFreePort();
   const { SYSDUMP_PASSWORD: _password, SYSDUMP_ALLOW_HTTP: _allowHttp, ...inherited } = process.env;
-  const child = spawn(process.execPath, ["server.ts", ...args], { env: { ...inherited, ...env, PORT: String(port), HOST: "127.0.0.1" } });
+
+  // Send the style download of the server to a closed port, so that the tests start fast and send no request to the style hosts.
+  // The server then links to the remote styles, which the tests do not load. The probes use node:https, which this setting does not change.
+  const offline = { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:9" };
+  const child = spawn(process.execPath, ["server.ts", ...args], { env: { ...inherited, ...offline, ...env, PORT: String(port), HOST: "127.0.0.1" } });
   const output = { stdout: "", stderr: "" };
 
   child.stderr.on("data", (chunk) => {
@@ -290,6 +294,8 @@ describe("with a password in the environment", () => {
     { method: "GET", path: "/" },
     { method: "HEAD", path: "/" },
     { method: "GET", path: "/style.css" },
+    { method: "GET", path: "/app.js" },
+    { method: "GET", path: "/noscript.css" },
     { method: "GET", path: "/not-a-route" },
     { method: "GET", path: "/json" },
     { method: "GET", path: "/markdown" },
@@ -537,6 +543,106 @@ describe("the redacted view", () => {
     assert.ok(response.body.startsWith("# "));
     assert.ok(response.body.includes("\n## Environment\n"));
     assert.ok(response.body.includes("|---|---|"));
+  });
+});
+
+describe("the page", () => {
+  let server: TestServer;
+  let cookie: string;
+
+  /**
+   * Counts the rows of a page that show, and the rows that the filter hides.
+   *
+   * @param html The HTML of the page.
+   * @returns The count of the rows that show and the count of the hidden rows.
+   *
+   * @example
+   * countRows(page.body); // { shown: 2, hidden: 270 }
+   */
+  function countRows(html: string): { shown: number; hidden: number } {
+    const rows = html.match(/<tr [^>]*data-row[^>]*>/g) ?? [];
+    const hidden = rows.filter((row) => row.includes(" hidden")).length;
+
+    return { shown: rows.length - hidden, hidden };
+  }
+
+  before(async () => {
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD, SYSDUMP_TEST_MARKER: MARKER } });
+    cookie = await openSession(server);
+  });
+
+  after(() => server.child.kill());
+
+  test("the page permits scripts only from the server itself", async () => {
+    const response = await send(server, { headers: { cookie } });
+    const policy = String(response.headers["content-security-policy"]);
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.ok(policy.includes("script-src 'self'"));
+    assert.ok(!policy.includes("unsafe-inline"));
+    assert.ok(!/<script(?![^>]* src=)/.test(response.body));
+  });
+
+  test("the browser script defines each function that it calls", async () => {
+    const response = await send(server, { path: "/app.js", headers: { cookie } });
+    const called = new Set(response.body.match(/\bclient[A-Z]\w*(?=\()/g));
+    const missing = [...called].filter((name) => !response.body.includes(`function ${name}(`));
+
+    assert.equal(response.status, 200);
+    assert.match(String(response.headers["content-type"]), /javascript/);
+    assert.ok(called.size > 0);
+    assert.deepEqual(missing, []);
+  });
+
+  test("the stylesheet for a browser with no script is a file of the server", async () => {
+    const response = await send(server, { path: "/noscript.css", headers: { cookie } });
+
+    assert.equal(response.status, 200);
+    assert.match(String(response.headers["content-type"]), /text\/css/);
+  });
+
+  test("the page links to each section, so that the navigation works with no script", async () => {
+    const response = await send(server, { headers: { cookie } });
+    const targets = [...response.body.matchAll(/data-nav="([a-z]+)"/g)].map((match) => match[1]);
+
+    assert.ok(targets.length >= 17);
+    targets.forEach((id) => assert.ok(response.body.includes(`<section id="${id}"`)));
+  });
+
+  test("?q= filters the rows in the server, so that the filter works with no script", async () => {
+    const [all, filtered, none] = await Promise.all(["/", "/?q=sysdump_test_marker", "/?q=no-row-has-this-text"].map((path) => send(server, { path, headers: { cookie } })));
+    const rows = { all: countRows(all.body), filtered: countRows(filtered.body), none: countRows(none.body) };
+
+    assert.equal(rows.all.hidden, 0);
+    assert.equal(rows.filtered.shown, 1);
+    assert.equal(rows.filtered.hidden, rows.all.shown - 1);
+    assert.equal(rows.none.shown, 0);
+    assert.ok(filtered.body.includes(MARKER));
+  });
+
+  test("?collapsed= closes the named sections and no other section", async () => {
+    const response = await send(server, { path: "/?collapsed=env,memory", headers: { cookie } });
+    const isOpen = (id: string) => new RegExp(`<section id="${id}"[^>]*>\\s*<details[^>]* open>`).test(response.body);
+
+    assert.equal(isOpen("env"), false);
+    assert.equal(isOpen("memory"), false);
+    assert.equal(isOpen("headers"), true);
+    assert.equal(isOpen("probes"), true);
+  });
+
+  test("the page states which view is on", async () => {
+    const [full, redacted] = await Promise.all(["/", "/?redact=1"].map((path) => send(server, { path, headers: { cookie } })));
+
+    assert.ok(full.body.includes('data-view="full"'));
+    assert.ok(redacted.body.includes('data-view="redacted"'));
+  });
+
+  test("a filter text with HTML shows as text", async () => {
+    const response = await send(server, { path: `/?q=${encodeURIComponent('"><script>alert(1)</script>')}`, headers: { cookie } });
+
+    assert.equal(response.status, 200);
+    assert.ok(!response.body.includes("<script>alert(1)"));
   });
 });
 
