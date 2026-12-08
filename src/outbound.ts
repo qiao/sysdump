@@ -242,6 +242,10 @@ function timeRequest(url: string): Promise<TimedRequest> {
         result.body = `${result.body}${chunk}`.slice(0, MAX_OUTBOUND_BODY_CHARACTERS);
       });
       incoming.on("end", () => resolve({ ...result, ok: true, totalMs: elapsed() }));
+
+      // If the target closes the connection in the middle of the body, no end event and no error event comes. Give a result, so that the probe answers.
+      // After the end event, this second call changes nothing.
+      incoming.on("close", () => resolve({ ...result, error: "closed", totalMs: elapsed() }));
     });
 
     outgoing.on("error", (error) => {
