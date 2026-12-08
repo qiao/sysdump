@@ -4,7 +4,7 @@ A minimal probe for cloud runtimes. Deploy it to a platform, open the page, and 
 
 The default view shows all values, so the page is always behind a password. A [redacted view](#share-a-snapshot) hides secret values.
 
-It is one file, `server.ts`, with no runtime dependencies. Node.js 24 runs the TypeScript source directly.
+It has no runtime dependencies and no build step. Node.js 24 runs the TypeScript source directly: `server.ts` starts the server, and [`src/`](#files) has one file for each job.
 
 Run it with Node.js 24 or later:
 
@@ -167,3 +167,32 @@ pnpm test
 ```
 
 `SYSDUMP_FS_ROOT` sets a directory that the server reads the Linux system files from, such as `<root>/proc/self/status`. The tests use it to run the Linux parsers on example files. Do not set it in a deployment.
+
+### Files
+
+```
+request
+  │
+  ▼
+server.ts ── security headers ─► transport check ─► POST /login ─► session check ─► files ─► route table
+                                  (sign-in.ts)      (sign-in.ts)   (sign-in.ts)    (assets.ts)   │
+                                                                                                 ▼
+             /, /json, /markdown:  collect.ts + linux.ts ─► redact.ts ─► html.ts | json.ts | markdown.ts
+             /sleep, /stream, /size: probes.ts     /network, /clock: outbound.ts     /ws: websocket.ts
+```
+
+| File | Job |
+|---|---|
+| `server.ts` | Starts the server. Holds the path of each request and the route table |
+| `src/config.ts` | The settings from the environment and each limit |
+| `src/sign-in.ts` | The password, the session cookie, the transport check, the sign-in page |
+| `src/assets.ts` | Downloads the styles and the fonts at the start. Builds `/style.css` and `/app.js` |
+| `src/rows.ts` | The data shapes: a snapshot has sections, a section has rows |
+| `src/collect.ts`, `src/linux.ts` | One collector for each section. `linux.ts` reads `/proc` and `/sys` |
+| `src/redact.ts` | The redacted view. The page, the JSON output, and the Markdown output use it |
+| `src/summary.ts` | The 8 facts at the top of the page and in the JSON `summary` |
+| `src/html.ts`, `src/json.ts`, `src/markdown.ts` | One file for each output |
+| `src/probes.ts`, `src/websocket.ts`, `src/outbound.ts` | The limit probes, the WebSocket probe, the outbound probes |
+| `src/client.ts` | The browser script. The server sends its functions as `/app.js` |
+| `src/respond.ts`, `src/rate-limit.ts`, `src/text.ts` | Helpers that more than one file uses |
+| `src/page.css`, `src/sign-in.css`, `src/noscript.css` | The styles of the server, on top of the brand stylesheet |
