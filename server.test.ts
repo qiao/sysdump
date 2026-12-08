@@ -510,6 +510,24 @@ describe("with a password in the environment", () => {
     assert.equal(response.headers["set-cookie"], undefined);
   });
 
+  test("a client that resets the connection after an upgrade request with no session does not stop the server", async () => {
+    const socket = connect(server.port, "127.0.0.1");
+    const headers = Object.entries(UPGRADE_HEADERS).map(([name, value]) => `${name}: ${value}\r\n`).join("");
+
+    await once(socket, "connect");
+    socket.write(`GET /ws HTTP/1.1\r\nHost: localhost:${server.port}\r\n${headers}\r\n`);
+
+    // Wait until the server has the request, then reset the connection, as a client does when its process stops.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    socket.resetAndDestroy();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const response = await send(server);
+
+    assert.equal(response.status, 401);
+    assert.equal(server.child.exitCode, null);
+  });
+
   test("a client that stops in the middle of the body does not stop the server", async () => {
     const socket = connect(server.port, "127.0.0.1");
 

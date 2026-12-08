@@ -106,6 +106,10 @@ const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (r
 
 // An upgrade request goes through the same checks as each other request: the transport, then the session.
 server.on("upgrade", (request, socket) => {
+  // Node.js removes its error listener from the socket before this event. Add one, because an error event with no listener,
+  // such as a connection reset from the client, stops the process.
+  socket.on("error", () => socket.destroy());
+
   countRequest();
 
   if (!hasSafeTransport(request)) {

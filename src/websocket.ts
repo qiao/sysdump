@@ -54,7 +54,10 @@ export function isWebSocketPath(request: IncomingMessage): boolean {
  * refuseUpgrade(socket, 401);
  */
 export function refuseUpgrade(socket: Duplex, status: number): void {
-  socket.end(`HTTP/1.1 ${status} Refused\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n`);
+  const answer = `HTTP/1.1 ${status} Refused\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n`;
+
+  // Destroy the socket after the answer, so that a client that does not close its side holds no connection.
+  socket.end(answer, () => socket.destroy());
 }
 
 /**
@@ -83,7 +86,6 @@ export function upgradeToWebSocket(request: IncomingMessage, socket: Duplex): vo
   const timer = setTimeout(() => closeWebSocket(socket, CLOSE_POLICY), MAX_WEBSOCKET_MS);
 
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-  socket.on("error", () => socket.destroy());
   socket.once("close", () => {
     clearTimeout(timer);
     endProbe();
