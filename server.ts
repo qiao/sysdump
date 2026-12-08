@@ -13,7 +13,7 @@ import { delimiter, join } from "node:path";
 import { parseArgs } from "node:util";
 import { getHeapStatistics } from "node:v8";
 
-import * as client from "./src/client.ts";
+import { loadAssets } from "./src/assets.ts";
 import {
   ALLOWS_HTTP, ATTEMPT_WINDOW_MS, EMPTY_TEXT, HOST, MAX_ACTIVE_PROBES, MAX_ATTEMPTS, MAX_OUTBOUND_BODY_CHARACTERS, MAX_PROBES, MAX_SIGN_IN_BODY_BYTES, MAX_SIZE_BYTES,
   MAX_SLEEP_MS, MAX_STREAM_INTERVAL_MS, MAX_STREAM_MS, MAX_WEBSOCKET_MESSAGES, MAX_WEBSOCKET_MS, MAX_WEBSOCKET_PAYLOAD_BYTES, MIN_PASSWORD_LENGTH, MIN_STREAM_INTERVAL_MS,
@@ -21,7 +21,7 @@ import {
 } from "./src/config.ts";
 import { escapeHtml, formatBytes, formatCount, formatDuration } from "./src/format.ts";
 import { takeSlot, type WindowCounter } from "./src/rate-limit.ts";
-import { hasSafeTransport, hasSession, hideSessionCookie, loadCredentials, sendSignInPage, signIn, type SignInStyles } from "./src/sign-in.ts";
+import { hasSafeTransport, hasSession, hideSessionCookie, loadCredentials, sendSignInPage, signIn } from "./src/sign-in.ts";
 import { sendJson, sendText, type JsonValue, type Route, type RouteContext } from "./src/respond.ts";
 
 // The redacted view hides the value of a variable or a header whose name has one of these words.
@@ -95,10 +95,6 @@ const PROBES_SECTION_ID = "probes";
 const CGROUP_MEMORY_LIMIT_LABEL = "cgroup memory limit";
 const LIMIT_PROBE_COUNT = 4;
 
-const STYLE_PATH = "/style.css";
-const SCRIPT_PATH = "/app.js";
-const NOSCRIPT_CSS_PATH = "/noscript.css";
-
 // The page runs only the script of this server, so that markup in a header or a variable cannot run a script.
 const PAGE_CSP = "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -134,29 +130,6 @@ const SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
   "x-robots-tag": "noindex, nofollow",
 };
-
-const BRAND_CSS_URL = "https://vercel.com/geist/vercel-brand.css";
-const FONTS_CSS_URL = "https://fonts.googleapis.com/css2?family=Geist:wght@400..600&family=Geist+Mono:wght@400..600&display=block";
-
-// Google Fonts sends woff2 files only to a browser user agent.
-const BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0 Safari/537.36";
-
-// The styles of the page, of the page in a browser with no script, and of the sign-in page.
-const PAGE_CSS = readStyle("page.css");
-
-const NOSCRIPT_CSS = readStyle("noscript.css");
-
-const SIGN_IN_CSS = readStyle("sign-in.css");
-
-const REMOTE_LINKS = `<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..600&family=Geist+Mono:wght@400..600&display=block" referrerpolicy="no-referrer">
-<link rel="stylesheet" href="https://vercel.com/geist/vercel-brand.css">`;
-
-const REMOTE_HEAD = `${REMOTE_LINKS}
-<style>
-${PAGE_CSS}
-</style>`;
 
 // Each GET route that shows data. The server sends status 404 for a path that is not in this table.
 const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
@@ -254,164 +227,6 @@ server.listen(PORT, HOST, () => {
 const stop = () => server.close(() => process.exit(0));
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
-
-// Styles and fonts
-
-/**
- * Reads one stylesheet of the server. The stylesheets are files, so that an editor shows them as CSS.
- *
- * @param name The file name in the `src` directory.
- * @returns The CSS text.
- *
- * @example
- * const css = readStyle("page.css");
- */
-function readStyle(name: string): string {
-  return readFileSync(new URL(`./src/${name}`, import.meta.url), "utf8");
-}
-
-interface Asset {
-  type: string;
-  body: string | Buffer;
-}
-
-interface Assets {
-  head: string;
-  files: Map<string, Asset>;
-  signIn: SignInStyles;
-}
-
-/**
- * Downloads the brand stylesheet and the Latin Geist fonts once at startup, and serves them from this server in one stylesheet.
- * A same-origin stylesheet in <head> blocks the first paint, and the fonts are in the stylesheet,
- * so the page shows no flash of unstyled text. If the download fails, the page links to the remote files.
- */
-async function loadAssets(): Promise<Assets> {
-  try {
-    const [brandCss, fontsCss] = await Promise.all([fetchText(BRAND_CSS_URL), fetchText(FONTS_CSS_URL, BROWSER_USER_AGENT)]);
-    const faces = [...fontsCss.matchAll(/\/\* latin \*\/\s*(@font-face\s*\{[^}]*\})/g)].map((match) => match[1] ?? "");
-    const fonts = await Promise.all(faces.map(downloadFontFace));
-    const files = new Map<string, Asset>();
-
-    // The stylesheet holds the fonts as data URLs. A stylesheet in <head> blocks the first paint, so the first paint has the fonts
-    // and no text changes its size later.
-    const inlineFaces = fonts.map((font) => font.face.replace(font.path, `data:font/woff2;base64,${font.body.toString("base64")}`));
-    const css = [...inlineFaces, brandCss, PAGE_CSS].join("\n");
-    files.set(STYLE_PATH, { type: "text/css; charset=utf-8", body: css });
-    addPageFiles(files);
-
-    // The sign-in page holds its styles and its font inline, so a client with no session makes no other request.
-    const sansFace = inlineFaces.find((face) => face.includes("'Geist'")) ?? "";
-    const signInCss = [sansFace, brandCss, SIGN_IN_CSS].join("\n");
-    const signIn = { head: `<style>${signInCss}</style>`, csp: buildSignInCsp(hashStyle(signInCss), "data:") };
-
-    return { head: `<link rel="stylesheet" href="${toVersionedPath(STYLE_PATH, css)}">`, files, signIn };
-  } catch (error) {
-    console.warn(`Cannot download the styles, so the page links to the remote files: ${String(error)}`);
-
-    const head = `${REMOTE_LINKS}\n<style>${SIGN_IN_CSS}</style>`;
-    const csp = buildSignInCsp(`https://vercel.com https://fonts.googleapis.com ${hashStyle(SIGN_IN_CSS)}`, "https://fonts.gstatic.com");
-
-    const files = new Map<string, Asset>();
-    addPageFiles(files);
-
-    return { head: REMOTE_HEAD, files, signIn: { head, csp } };
-  }
-}
-
-/**
- * Adds a version to the path of a file. The browser keeps a file for 1 day, so a new version of the file needs a new URL.
- *
- * @param path The path of the file.
- * @param body The content of the file.
- * @returns The path with a query that changes when the content changes.
- *
- * @example
- * toVersionedPath("/app.js", script); // "/app.js?v=3f2a9c1b"
- */
-function toVersionedPath(path: string, body: string): string {
-  return `${path}?v=${createHash("sha256").update(body).digest("hex").slice(0, 8)}`;
-}
-
-/**
- * Adds the browser script and the stylesheet for a browser with no script to the files that the server serves.
- * These files come from this source file, so the server has them also when the style download fails.
- *
- * @param files The files of the server. The function adds 2 entries.
- * @returns Nothing.
- *
- * @example
- * addPageFiles(files);
- */
-function addPageFiles(files: Map<string, Asset>): void {
-  // The script is the source text of each function that src/client.ts exports.
-  // An arrow function around the text keeps the names of the functions out of the global scope of the page.
-  const script = `"use strict";\n(() => {\n${Object.values(client).map(String).join("\n\n")}\n\nclientStart();\n})();\n`;
-
-  files.set(SCRIPT_PATH, { type: "text/javascript; charset=utf-8", body: script });
-  files.set(NOSCRIPT_CSS_PATH, { type: "text/css; charset=utf-8", body: NOSCRIPT_CSS });
-}
-
-/**
- * Builds the content security policy of the sign-in page. The policy permits no script, and no source that the page does not use.
- *
- * @param styleSources The permitted style sources.
- * @param fontSources The permitted font sources.
- * @returns The `Content-Security-Policy` header value.
- *
- * @example
- * const csp = buildSignInCsp(hashStyle(css), "data:");
- */
-function buildSignInCsp(styleSources: string, fontSources: string): string {
-  return `default-src 'none'; style-src ${styleSources}; font-src ${fontSources}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
-}
-
-/**
- * Hashes the content of an inline `<style>` element, so the policy permits only this content.
- *
- * @param css The exact text between the `<style>` tags.
- * @returns The hash source for a `style-src` directive.
- *
- * @example
- * hashStyle("body { margin: 0 }"); // "'sha256-...'"
- */
-function hashStyle(css: string): string {
-  return `'sha256-${createHash("sha256").update(css).digest("base64")}'`;
-}
-
-async function downloadFontFace(face: string): Promise<{ path: string; face: string; body: Buffer }> {
-  const url = face.match(/url\((https:[^)]+\.woff2)\)/)?.[1];
-
-  if (!url) {
-    throw new Error("A @font-face rule has no woff2 URL");
-  }
-
-  const response = await fetch(url, { signal: AbortSignal.timeout(STYLE_DOWNLOAD_TIMEOUT_MS) });
-
-  if (!response.ok) {
-    throw new Error(`${url} returned ${response.status}`);
-  }
-
-  const path = `/fonts/${url.split("/").pop()}`;
-
-  return { path, face: face.replace(url, path), body: Buffer.from(await response.arrayBuffer()) };
-}
-
-async function fetchText(url: string, userAgent?: string): Promise<string> {
-  const headers: Record<string, string> = {};
-
-  if (userAgent) {
-    headers["user-agent"] = userAgent;
-  }
-
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(STYLE_DOWNLOAD_TIMEOUT_MS) });
-
-  if (!response.ok) {
-    throw new Error(`${url} returned ${response.status}`);
-  }
-
-  return response.text();
-}
 
 // Routes
 
@@ -1724,9 +1539,7 @@ function renderPage(sections: Section[], snapshot: SystemSnapshot, view: PageVie
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="light dark">
 <title>System dump</title>
-${assets.head}
-<script src="${toVersionedPath(SCRIPT_PATH, String(assets.files.get(SCRIPT_PATH)?.body))}" defer></script>
-<noscript><link rel="stylesheet" href="${toVersionedPath(NOSCRIPT_CSS_PATH, NOSCRIPT_CSS)}"></noscript>
+${assets.pageHead}
 </head>
 <body class="vbg-report">
 <a class="vbg-skip-link" href="#main">Skip to content</a>
