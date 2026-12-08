@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { request, WebSocket, type IncomingHttpHeaders, type OutgoingHttpHeaders } from "node:http";
-import { createServer, type AddressInfo } from "node:net";
+import { connect, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -118,7 +118,14 @@ async function send(server: TestServer, { method = "GET", path = "/", headers = 
 
   if (body !== undefined) {
     outgoing.setHeader("content-type", "application/x-www-form-urlencoded");
-    outgoing.setHeader("content-length", Buffer.byteLength(body));
+
+    // If a test set the body length or chunked encoding, keep the header, because the test examines that body form.
+    const hasBodyLength = outgoing.hasHeader("content-length") || outgoing.hasHeader("transfer-encoding");
+
+    if (!hasBodyLength) {
+      outgoing.setHeader("content-length", Buffer.byteLength(body));
+    }
+
     outgoing.write(body);
   }
 
@@ -409,6 +416,46 @@ describe("with a password in the environment", () => {
 
     assert.equal(response.status, 413);
     assert.equal(response.headers["set-cookie"], undefined);
+  });
+
+  test("a chunked sign-in with the correct password gives a session", async () => {
+    const response = await signIn(server, PASSWORD, { "transfer-encoding": "chunked" });
+
+    assert.equal(response.status, 303);
+    assert.ok(readSessionCookie(response).pair.length > 0);
+  });
+
+  test("a large chunked sign-in body is refused", async () => {
+    const response = await signIn(server, "a".repeat(5000), { "transfer-encoding": "chunked" });
+
+    assert.equal(response.status, 413);
+    assert.equal(response.headers["set-cookie"], undefined);
+  });
+
+  test("the bytes after a false small Content-Length do not reach the password check", async () => {
+    // The correct password comes after the 4096 bytes that the header declares.
+    const body = `${"a".repeat(4096)}&${new URLSearchParams({ password: PASSWORD })}`;
+    const response = await send(server, { method: "POST", path: "/login", headers: { "content-length": 4096, connection: "close" }, body });
+
+    // The status is 400 or 401, because the HTTP parser can refuse the extra bytes before the password check answers.
+    assert.notEqual(response.status, 303);
+    assert.equal(response.headers["set-cookie"], undefined);
+  });
+
+  test("a client that stops in the middle of the body does not stop the server", async () => {
+    const socket = connect(server.port, "127.0.0.1");
+
+    await once(socket, "connect");
+
+    // Read the response, because a socket that reads no data does not see that the server closed the connection.
+    socket.resume();
+    socket.end(`POST /login HTTP/1.1\r\nHost: localhost:${server.port}\r\nContent-Length: 100\r\n\r\npassword=`);
+    await once(socket, "close");
+
+    const response = await send(server);
+
+    assert.equal(response.status, 401);
+    assert.equal(server.child.exitCode, null);
   });
 });
 
