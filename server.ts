@@ -2,7 +2,6 @@ import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from
 import { readFile, statfs } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
-import { text } from "node:stream/consumers";
 import { parseArgs } from "node:util";
 
 // Listen on loopback by default, so a local run does not show the environment to the network. The Docker image sets HOST=0.0.0.0.
@@ -364,11 +363,16 @@ async function signIn(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  // If the body has no length or is too large, refuse the request, because the server must not buffer a body with no limit.
-  const hasSmallBody = Number(request.headers["content-length"]) <= MAX_SIGN_IN_BODY_BYTES;
+  // If the `Content-Length` header gives a size above the limit, refuse the request before the server reads the body,
+  // because the body is too large. A chunked body from a proxy has no `Content-Length` header, so `readBody` counts the bytes.
+  const declaresLargeBody = Number(request.headers["content-length"]) > MAX_SIGN_IN_BODY_BYTES;
 
-  if (!hasSmallBody) {
-    response.writeHead(413, { "content-type": "text/plain", connection: "close" }).end("The request is too large\n");
+  // If the client stops before the end of the body, the read fails. Use no body then, because a failed read must not stop the process.
+  const body = declaresLargeBody ? undefined : await readBody(request, MAX_SIGN_IN_BODY_BYTES).catch(() => undefined);
+
+  if (body === undefined) {
+    // Destroy the request after the response, so that the server reads no more of the body.
+    response.writeHead(413, { "content-type": "text/plain", connection: "close" }).end("The request is too large\n", () => request.destroy());
     return;
   }
 
@@ -380,7 +384,7 @@ async function signIn(request: IncomingMessage, response: ServerResponse): Promi
     return;
   }
 
-  const password = new URLSearchParams(await text(request)).get("password") ?? "";
+  const password = new URLSearchParams(body).get("password") ?? "";
 
   if (!isCorrectPassword(password)) {
     sendSignInPage(response, { status: 401, message: INCORRECT_MESSAGE });
@@ -388,6 +392,35 @@ async function signIn(request: IncomingMessage, response: ServerResponse): Promi
   }
 
   response.writeHead(303, { location: "/", "set-cookie": createSessionCookie(request, now) }).end();
+}
+
+/**
+ * Reads the body of a request, and stops when the body is larger than the limit.
+ *
+ * @param request The request.
+ * @param maxBytes The largest permitted body size in bytes.
+ * @returns The body as text, or `undefined` if the body is larger than the limit.
+ *
+ * @example
+ * const body = await readBody(request, 4096);
+ */
+async function readBody(request: IncomingMessage, maxBytes: number): Promise<string | undefined> {
+  // Keep the request open when the loop stops early, so that the caller can send a response.
+  const incoming: AsyncIterable<Buffer> = request.iterator({ destroyOnReturn: false });
+  const chunks: Buffer[] = [];
+  let size = 0;
+
+  for await (const chunk of incoming) {
+    size += chunk.length;
+
+    if (size > maxBytes) {
+      return undefined;
+    }
+
+    chunks.push(chunk);
+  }
+
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /**
