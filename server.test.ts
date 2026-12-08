@@ -756,6 +756,16 @@ describe("the system sections on a Linux container", () => {
     assert.equal(container.pid1, "init");
   });
 
+  test("the summary gives the limits of the container and the routes of the probes", async () => {
+    const body = JSON.parse((await send(server, { path: "/json", headers: { cookie: await openSession(server) } })).body);
+
+    assert.equal(body.summary.usableMemory, 268435456);
+    assert.equal(body.summary.usableCpus, 0.5);
+    assert.equal(body.summary.instanceId, body.sections.instance.instanceId);
+    assert.equal(typeof body.summary.uptime, "number");
+    assert.deepEqual(body.probes, { outbound: "/network", clock: "/clock" });
+  });
+
   test("the security section decodes seccomp and the capabilities", () => {
     const security = sections.security!;
 

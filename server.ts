@@ -1858,6 +1858,10 @@ interface JsonSnapshot {
   collectedAt: string;
   /** `true` if the secret values show as `[redacted]`. */
   redacted: boolean;
+  /** The facts that a reader looks for first, such as the region and the usable memory in bytes. The sections hold the sources. */
+  summary: Record<string, JsonValue>;
+  /** The routes of the on-demand probes. The snapshot has no probe result, because a probe sends requests to other hosts. */
+  probes: Record<string, string>;
   sections: Record<string, Record<string, JsonValue>>;
 }
 
@@ -1886,7 +1890,10 @@ function toJsonSnapshot(sections: Section[], snapshot: SystemSnapshot, { isRedac
     return [section.id, Object.fromEntries(values)];
   });
 
-  return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, redacted: isRedacted, sections: Object.fromEntries(entries) };
+  const summary = Object.fromEntries(buildSummary(snapshot).map((item): [string, JsonValue] => [item.key, item.raw]));
+  const probes = { outbound: "/network", clock: "/clock" };
+
+  return { schemaVersion: JSON_SCHEMA_VERSION, collectedAt: snapshot.collectedAt, redacted: isRedacted, summary, probes, sections: Object.fromEntries(entries) };
 }
 
 /**
@@ -2939,6 +2946,10 @@ interface SummaryItem {
   label: string;
   value: string;
   detail: string;
+  /** The key in the summary of the JSON output. */
+  key: string;
+  /** The machine value for the JSON output. */
+  raw: JsonValue;
   /** The ID of the row that holds the full value. */
   href: string;
 }
@@ -3022,7 +3033,7 @@ function detectPlatform(): { name?: string; variable?: string; region?: string; 
  * @returns The items of the summary.
  *
  * @example
- * buildSummary(snapshot)[3]; // { label: "Memory", value: "512.00 MiB", detail: "Limit of the container", href: "#memory-Memory-limit" }
+ * buildSummary(snapshot)[3]; // { label: "Memory", key: "usableMemory", raw: 536870912, value: "512.00 MiB", detail: "Container limit. Host: 2.00 GiB", href: "#container-Memory-limit" }
  */
 function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
   const platform = detectPlatform();
@@ -3040,14 +3051,14 @@ function buildSummary(snapshot: SystemSnapshot): SummaryItem[] {
   const requestCount = snapshot.instance.find((row) => row.label === "Request count");
 
   return [
-    { label: "Platform", value: platform.name ?? "Not detected", detail: platform.variable ? `${platform.variable} is set` : "No known platform variable is set", href: platform.variable ? `#env-${platform.variable}` : "#env" },
-    { label: "Region", value: platform.region ?? "Not available", detail: platform.regionVariable ?? "No region variable is set", href: platform.regionVariable ? `#env-${platform.regionVariable}` : "#env" },
-    { label: "Memory", value: memoryLimit?.row?.value ?? formatBytes(snapshot.memoryTotal), detail: memoryLimit ? `Container limit. Host: ${formatBytes(snapshot.memoryTotal)}` : "Total of the host, no limit", href: memoryLimit?.href ?? "#memory-Total" },
-    { label: "CPUs", value: String(snapshot.cpu.count), detail: typeof cpuQuota?.raw === "number" ? `Quota of ${cpuQuota.raw.toFixed(2)} CPU` : snapshot.cpu.model, href: typeof cpuQuota?.raw === "number" ? "#container-CPU-quota" : "#cpu" },
-    { label: "Instance", value: instance.id, detail: `${startType?.raw === "cold" ? "Cold start" : "Warm"}, request ${requestCount?.value ?? ""}`, href: "#instance-Instance-ID" },
-    { label: "Uptime", value: formatDuration(process.uptime()), detail: `Started ${new Date(instance.startedAt).toISOString().slice(11, 19)} UTC`, href: "#instance-Uptime" },
-    { label: "Node.js", value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, href: "#runtime-Node.js-version" },
-    { label: "OS", value: osLabel, detail: `${os.type()} ${os.release()}`, href: "#os" },
+    { label: "Platform", key: "platform", raw: platform.name ?? null, value: platform.name ?? "Not detected", detail: platform.variable ? `${platform.variable} is set` : "No known platform variable is set", href: platform.variable ? `#env-${platform.variable}` : "#env" },
+    { label: "Region", key: "region", raw: platform.region ?? null, value: platform.region ?? "Not available", detail: platform.regionVariable ?? "No region variable is set", href: platform.regionVariable ? `#env-${platform.regionVariable}` : "#env" },
+    { label: "Memory", key: "usableMemory", raw: typeof memoryLimit?.row?.raw === "number" ? memoryLimit.row.raw : snapshot.memoryTotal, value: memoryLimit?.row?.value ?? formatBytes(snapshot.memoryTotal), detail: memoryLimit ? `Container limit. Host: ${formatBytes(snapshot.memoryTotal)}` : "Total of the host, no limit", href: memoryLimit?.href ?? "#memory-Total" },
+    { label: "CPUs", key: "usableCpus", raw: typeof cpuQuota?.raw === "number" ? cpuQuota.raw : snapshot.cpu.count, value: String(snapshot.cpu.count), detail: typeof cpuQuota?.raw === "number" ? `Quota of ${cpuQuota.raw.toFixed(2)} CPU` : snapshot.cpu.model, href: typeof cpuQuota?.raw === "number" ? "#container-CPU-quota" : "#cpu" },
+    { label: "Instance", key: "instanceId", raw: instance.id, value: instance.id, detail: `${startType?.raw === "cold" ? "Cold start" : "Warm"}, request ${requestCount?.value ?? ""}`, href: "#instance-Instance-ID" },
+    { label: "Uptime", key: "uptime", raw: process.uptime(), value: formatDuration(process.uptime()), detail: `Started ${new Date(instance.startedAt).toISOString().slice(11, 19)} UTC`, href: "#instance-Uptime" },
+    { label: "Node.js", key: "node", raw: process.versions.node, value: process.versions.node, detail: `${os.platform()} ${os.arch()}`, href: "#runtime-Node.js-version" },
+    { label: "OS", key: "os", raw: osLabel, value: osLabel, detail: `${os.type()} ${os.release()}`, href: "#os" },
   ];
 }
 
