@@ -137,6 +137,45 @@ async function send(server: TestServer, { method = "GET", path = "/", headers = 
   return { status: incoming.statusCode, headers: incoming.headers, body: Buffer.concat(chunks).toString("utf8") };
 }
 
+/**
+ * Sends the exact text of one HTTP request, for a request form that the HTTP client of Node.js does not send.
+ *
+ * @param server The test server.
+ * @param text The request text. The server closes the connection after the response if the text has `Connection: close`.
+ * @returns The text of the response, with the status line first.
+ *
+ * @example
+ * const response = await sendText(server, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+ */
+async function sendText(server: TestServer, text: string): Promise<string> {
+  const socket = connect(server.port, "127.0.0.1");
+  const chunks: Buffer[] = await socket.end(text).toArray();
+
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
+ * Starts a GET request and stops it from the client before the response ends, as a proxy does when its client goes away.
+ *
+ * @param server The test server.
+ * @param path The path and the query.
+ * @param cookie The session cookie.
+ * @returns A promise that resolves after the client closed the connection.
+ *
+ * @example
+ * await abortRequest(server, "/sleep?ms=60000", cookie);
+ */
+async function abortRequest(server: TestServer, path: string, cookie: string): Promise<void> {
+  const socket = connect(server.port, "127.0.0.1");
+
+  socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost:${server.port}\r\nCookie: ${cookie}\r\n\r\n`);
+
+  // Wait until the server has the request and the probe runs.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  socket.destroy();
+}
+
 // Example content of the Linux system files, for a container with a CPU quota, a memory limit, and a seccomp filter.
 const LINUX_FILES: Record<string, string> = {
   "/etc/os-release": 'PRETTY_NAME="Example Linux 1"\nID=example\n',
@@ -404,6 +443,25 @@ describe("with a password in the environment", () => {
     assert.equal(signInByHost.headers["set-cookie"], undefined);
   });
 
+  // A proxy that ends TLS reports the protocol of the client. A chain of proxies gives a list, where the first item is the client.
+  const forwardedProtocols = [
+    { value: "https", status: 401 },
+    { value: "HTTPS", status: 401 },
+    { value: "https,http", status: 401 },
+    { value: "https, http", status: 401 },
+    { value: "http", status: 403 },
+    { value: "http,https", status: 403 },
+    { value: "wss", status: 403 },
+  ];
+
+  forwardedProtocols.forEach(({ value, status }) => {
+    test(`x-forwarded-proto "${value}" on a host that is not localhost gives status ${status}`, async () => {
+      const response = await send(server, { headers: { host: "sysdump.example", "x-forwarded-proto": value } });
+
+      assert.equal(response.status, status);
+    });
+  });
+
   test("a sign-in form from a different site is refused", async () => {
     const response = await signIn(server, PASSWORD, { "sec-fetch-site": "cross-site" });
 
@@ -430,6 +488,13 @@ describe("with a password in the environment", () => {
 
     assert.equal(response.status, 413);
     assert.equal(response.headers["set-cookie"], undefined);
+  });
+
+  test("a sign-in with no body, no Content-Length, and no chunked encoding gives no session", async () => {
+    const response = await sendText(server, `POST /login HTTP/1.1\r\nHost: localhost:${server.port}\r\nConnection: close\r\n\r\n`);
+
+    assert.ok(response.startsWith("HTTP/1.1 401 "));
+    assert.ok(!response.toLowerCase().includes("set-cookie"));
   });
 
   test("the bytes after a false small Content-Length do not reach the password check", async () => {
@@ -930,6 +995,17 @@ describe("the limit probes", () => {
       assert.equal(response.status, 400);
       assert.equal(typeof body.max, "number");
     });
+  });
+
+  test("a client that stops in the middle of a probe releases the probe and does not stop the server", async () => {
+    // 4 probes run at the same time, which is the limit, so the next probe passes only if each stopped probe released its place.
+    await Promise.all(Array.from({ length: 4 }, () => abortRequest(server, "/sleep?ms=60000", cookie)));
+    await Promise.all(["/stream?ms=60000&interval=100", "/size?bytes=67108864"].map((path) => abortRequest(server, path, cookie)));
+
+    const response = await send(server, { path: "/sleep?ms=1", headers: { cookie } });
+
+    assert.equal(response.status, 200);
+    assert.equal(server.child.exitCode, null);
   });
 
   test("/ws sends each text message back", async () => {
