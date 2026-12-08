@@ -1,0 +1,83 @@
+// The text forms of numbers, errors, and HTML text that more than one file uses.
+
+const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+/**
+ * Formats a byte count with a binary unit.
+ *
+ * @param bytes The byte count.
+ * @returns The formatted value, such as `1.50 GiB`.
+ *
+ * @example
+ * formatBytes(1536); // "1.50 KiB"
+ */
+export function formatBytes(bytes: number): string {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const exponent = Math.min(Math.floor(Math.log2(Math.max(bytes, 1)) / 10), units.length - 1);
+
+  if (exponent === 0) {
+    return `${bytes} B`;
+  }
+
+  return `${(bytes / 1024 ** exponent).toFixed(2)} ${units[exponent]}`;
+}
+
+/**
+ * Formats a number with a comma between each group of 3 digits, so that a person can read a large count.
+ *
+ * @param count The number.
+ * @returns The formatted number, with 3 decimal places at most.
+ *
+ * @example
+ * formatCount(17179869184); // "17,179,869,184"
+ */
+export function formatCount(count: number): string {
+  return count.toLocaleString("en-US", { maximumFractionDigits: 3 });
+}
+
+/**
+ * Formats a duration with days, hours, minutes, and seconds. The text starts at the first unit that is not 0.
+ *
+ * @param seconds The duration in seconds.
+ * @returns The formatted duration.
+ *
+ * @example
+ * formatDuration(3725.4); // "1h 2m 5s"
+ * formatDuration(8); // "8s"
+ */
+export function formatDuration(seconds: number): string {
+  const parts = [`${Math.floor(seconds / 86400)}d`, `${Math.floor((seconds % 86400) / 3600)}h`, `${Math.floor((seconds % 3600) / 60)}m`, `${Math.floor(seconds % 60)}s`];
+  const first = parts.findIndex((part) => !part.startsWith("0"));
+
+  return parts.slice(first === -1 ? parts.length - 1 : first).join(" ");
+}
+
+/**
+ * Replaces the characters that HTML reads as markup, because headers and environment values can hold markup.
+ *
+ * @param value The text.
+ * @returns The text that is safe in HTML content and in an attribute value with quotation marks.
+ *
+ * @example
+ * escapeHtml('<a href="x">'); // "&lt;a href=&quot;x&quot;&gt;"
+ */
+export function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => HTML_ESCAPES[character] ?? character);
+}
+
+/**
+ * Reads the error code of a caught value, such as `ENETUNREACH` or `EACCES`.
+ *
+ * @param error The value from a `catch`.
+ * @returns The code. If the value has no code, the name of the error.
+ *
+ * @example
+ * toErrorCode(Object.assign(new Error("read-only"), { code: "EROFS" })); // "EROFS"
+ */
+export function toErrorCode(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return String(error);
+  }
+
+  return "code" in error && typeof error.code === "string" ? error.code : error.name;
+}

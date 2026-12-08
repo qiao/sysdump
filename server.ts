@@ -14,21 +14,14 @@ import { parseArgs } from "node:util";
 import { getHeapStatistics } from "node:v8";
 
 import * as client from "./src/client.ts";
-
-// Listen on loopback by default, so a local run does not show the environment to the network. The Docker image sets HOST=0.0.0.0.
-const host = process.env.HOST ?? "127.0.0.1";
-const port = Number(process.env.PORT ?? 3000);
-
-const PASSWORD_ENV = "SYSDUMP_PASSWORD";
-
-// Plain HTTP sends the password as clear text, so the server refuses it unless this variable is "1".
-const allowsHttp = process.env.SYSDUMP_ALLOW_HTTP === "1";
-
-// A shorter password is too easy to guess, because the attempt limit holds only in one process.
-const MIN_PASSWORD_LENGTH = 12;
-
-// The page shows this text in place of the password and the session cookie.
-const REDACTED = "[redacted]";
+import {
+  ALLOWS_HTTP, ATTEMPT_WINDOW_MS, EMPTY_TEXT, HOST, MAX_ACTIVE_PROBES, MAX_ATTEMPTS, MAX_OUTBOUND_BODY_CHARACTERS, MAX_PROBES, MAX_SIGN_IN_BODY_BYTES, MAX_SIZE_BYTES,
+  MAX_SLEEP_MS, MAX_STREAM_INTERVAL_MS, MAX_STREAM_MS, MAX_WEBSOCKET_MESSAGES, MAX_WEBSOCKET_MS, MAX_WEBSOCKET_PAYLOAD_BYTES, MIN_PASSWORD_LENGTH, MIN_STREAM_INTERVAL_MS,
+  NOT_RUN_TEXT, OUTBOUND_TIMEOUT_MS, PASSWORD_ENV, PORT, PROBE_WINDOW_MS, REDACTED, SESSION_SECONDS, SIGN_IN_PATH, STYLE_DOWNLOAD_TIMEOUT_MS, SYSTEM_ROOT, WEBSOCKET_PATH,
+} from "./src/config.ts";
+import { escapeHtml, formatBytes, formatCount, formatDuration } from "./src/format.ts";
+import { takeSlot, type WindowCounter } from "./src/rate-limit.ts";
+import { sendJson, sendText, type JsonValue, type Route, type RouteContext } from "./src/respond.ts";
 
 // The redacted view hides the value of a variable or a header whose name has one of these words.
 const SECRET_NAME_WORDS: ReadonlySet<string> = new Set([
@@ -66,42 +59,13 @@ const LONG_TOKEN = /[A-Za-z0-9+_=-]{32,}/g;
 // Separates the keys of sysdump from other uses of the same password.
 const KEY_SALT = "sysdump-v1";
 
-// The server reads the Linux system files, such as /proc/self/status, below this directory.
-// The tests set it to a directory of example files, so that the Linux parsers also run on macOS.
-const SYSTEM_ROOT = process.env.SYSDUMP_FS_ROOT ?? "";
-
 // Increase this number when a key of the JSON output gets a new name or a new meaning.
 const JSON_SCHEMA_VERSION = 1;
 
-const SIGN_IN_PATH = "/login";
 const SESSION_COOKIE = "sysdump_session";
-const SESSION_SECONDS = 3600;
-const MAX_SIGN_IN_BODY_BYTES = 4096;
-
-// One process accepts this many sign-in attempts from all clients in each window.
-const MAX_ATTEMPTS = 10;
-const ATTEMPT_WINDOW_MS = 60_000;
-
-// One process accepts this many probe requests from all clients in each window, because each probe uses time, memory, or bandwidth of the host.
-const MAX_PROBES = 30;
-const PROBE_WINDOW_MS = 60_000;
-
-// One process runs this many probes at the same time, so that long probes cannot hold many connections.
-const MAX_ACTIVE_PROBES = 4;
-
-// 900 s is the longest request that the common platforms permit, so a longer sleep finds no new limit.
-const MAX_SLEEP_MS = 900_000;
-const MAX_STREAM_MS = 900_000;
-const MIN_STREAM_INTERVAL_MS = 100;
-const MAX_STREAM_INTERVAL_MS = 60_000;
-
-// 64 MiB is above the response limits of the common platforms, and one request cannot use more bandwidth than that.
-const MAX_SIZE_BYTES = 64 * 1024 * 1024;
 
 // The size probe sends this buffer of zero bytes again and again.
 const FILLER = Buffer.alloc(64 * 1024);
-
-const WEBSOCKET_PATH = "/ws";
 
 // RFC 6455 gives this fixed text for the handshake.
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -113,11 +77,6 @@ const WEBSOCKET_CLOSE_NORMAL = 1000;
 const WEBSOCKET_CLOSE_PROTOCOL = 1002;
 const WEBSOCKET_CLOSE_POLICY = 1008;
 const WEBSOCKET_CLOSE_TOO_LARGE = 1009;
-
-// A frame with a longer payload needs the extended length field of RFC 6455.
-const MAX_WEBSOCKET_PAYLOAD_BYTES = 125;
-const MAX_WEBSOCKET_MESSAGES = 100;
-const MAX_WEBSOCKET_MS = 30_000;
 
 // The outbound probes send requests to these hosts. No other route sends a request to a different host after the start.
 // The 2 Cloudflare URLs have IP addresses, so each one tests one IP version with no DNS lookup, and each one reports the egress address.
@@ -131,18 +90,8 @@ const DNS_PROBE_HOST = "www.google.com";
 // The clock probe reads the Date header of this URL. The response has no body.
 const CLOCK_URL = "https://www.google.com/generate_204";
 
-// Each outbound request and the DNS lookup stop after this time.
-const OUTBOUND_TIMEOUT_MS = 3000;
-const MAX_OUTBOUND_BODY_CHARACTERS = 4096;
-
-// The page shows this text for a value that is an empty string.
-const EMPTY_TEXT = "Empty string";
-
 // The page shows the first lines of a longer value, with a control that shows the full value.
 const LONG_VALUE_CHARACTERS = 320;
-
-// The text of a probe row before the reader runs the probe.
-const NOT_RUN_TEXT = "Not run";
 
 const PROBES_SECTION_ID = "probes";
 
@@ -198,9 +147,6 @@ const SECURITY_HEADERS = {
 const BRAND_CSS_URL = "https://vercel.com/geist/vercel-brand.css";
 const FONTS_CSS_URL = "https://fonts.googleapis.com/css2?family=Geist:wght@400..600&family=Geist+Mono:wght@400..600&display=block";
 
-// Limits the startup delay when the host has no internet access.
-const FETCH_TIMEOUT_MS = 5000;
-
 // Google Fonts sends woff2 files only to a browser user agent.
 const BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0 Safari/537.36";
 
@@ -221,23 +167,10 @@ const REMOTE_HEAD = `${REMOTE_LINKS}
 ${PAGE_CSS}
 </style>`;
 
-/** The data that a route gets for one request. */
-interface RouteContext {
-  request: IncomingMessage;
-  response: ServerResponse;
-  /** The request URL. The origin is a placeholder, because a route uses only the path and the query. */
-  url: URL;
-  /** The position of the request in the requests of this instance. The first request has the number 1. */
-  requestNumber: number;
-}
-
-/** Sends the response of one GET route. The server calls a route only for a client with a session. */
-type Route = (context: RouteContext) => Promise<void> | void;
-
 // Each GET route that shows data. The server sends status 404 for a path that is not in this table.
 const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
   ["/", sendSnapshot],
-  ["/json", sendJson],
+  ["/json", sendJsonSnapshot],
   ["/markdown", sendMarkdown],
   ["/sleep", sendSleepProbe],
   ["/stream", sendStreamProbe],
@@ -284,7 +217,7 @@ const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (r
   Object.entries(SECURITY_HEADERS).forEach(([name, value]) => response.setHeader(name, value));
 
   if (!hasSafeTransport(request)) {
-    response.writeHead(403, { "content-type": "text/plain" }).end("Use HTTPS or localhost\n");
+    sendText(response, 403, "Use HTTPS or localhost");
     return;
   }
 
@@ -310,7 +243,7 @@ const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (r
   const route = ROUTES.get(path);
 
   if (request.method !== "GET" || !route) {
-    response.writeHead(404, { "content-type": "text/plain" }).end("Not found\n");
+    sendText(response, 404, "Not found");
     return;
   }
 
@@ -318,15 +251,15 @@ const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (r
     await route({ request, response, url, requestNumber });
   } catch (error) {
     console.error(error);
-    response.writeHead(500, { "content-type": "text/plain" }).end("Cannot collect the system data\n");
+    sendText(response, 500, "Cannot collect the system data");
   }
 });
 
 server.on("upgrade", upgradeToWebSocket);
 
-server.listen(port, host, () => {
+server.listen(PORT, HOST, () => {
   instance.listeningAt = Date.now();
-  console.log(`sysdump is listening on http://${host}:${port}`);
+  console.log(`sysdump is listening on http://${HOST}:${PORT}`);
 });
 
 // Stops on Ctrl+C and on "docker stop" without the 10 s kill timeout.
@@ -460,7 +393,7 @@ async function signIn(request: IncomingMessage, response: ServerResponse): Promi
   const isFromOtherSite = fetchSite !== undefined && fetchSite !== "same-origin";
 
   if (isFromOtherSite) {
-    response.writeHead(403, { "content-type": "text/plain" }).end("Forbidden\n");
+    sendText(response, 403, "Forbidden");
     return;
   }
 
@@ -538,37 +471,6 @@ async function readBody(request: IncomingMessage, maxBytes: number): Promise<str
  */
 function takeAttempt(now: number): boolean {
   return takeSlot(attempts, MAX_ATTEMPTS, ATTEMPT_WINDOW_MS, now);
-}
-
-/** The count of the events in the current time window of a rate limit. */
-interface WindowCounter {
-  count: number;
-  windowStart: number;
-}
-
-/**
- * Counts one event against a rate limit. A new window starts when the current window is older than its length.
- *
- * @param counter The counter of the limit. The function changes it.
- * @param max The count of events that one window permits.
- * @param windowMs The length of a window in milliseconds.
- * @param now The current time in milliseconds.
- * @returns `true` if the event is in the limit of the current window.
- *
- * @example
- * takeSlot(probes, 30, 60_000, Date.now()); // true for the first 30 calls in one minute
- */
-function takeSlot(counter: WindowCounter, max: number, windowMs: number, now: number): boolean {
-  const isNewWindow = now - counter.windowStart >= windowMs;
-
-  if (isNewWindow) {
-    counter.windowStart = now;
-    counter.count = 0;
-  }
-
-  counter.count += 1;
-
-  return counter.count <= max;
 }
 
 /**
@@ -689,7 +591,7 @@ function getForwardedProto(request: IncomingMessage): string {
  * }
  */
 function hasSafeTransport(request: IncomingMessage): boolean {
-  if (allowsHttp) {
+  if (ALLOWS_HTTP) {
     return true;
   }
 
@@ -897,7 +799,7 @@ async function downloadFontFace(face: string): Promise<{ path: string; face: str
     throw new Error("A @font-face rule has no woff2 URL");
   }
 
-  const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const response = await fetch(url, { signal: AbortSignal.timeout(STYLE_DOWNLOAD_TIMEOUT_MS) });
 
   if (!response.ok) {
     throw new Error(`${url} returned ${response.status}`);
@@ -915,7 +817,7 @@ async function fetchText(url: string, userAgent?: string): Promise<string> {
     headers["user-agent"] = userAgent;
   }
 
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(STYLE_DOWNLOAD_TIMEOUT_MS) });
 
   if (!response.ok) {
     throw new Error(`${url} returned ${response.status}`);
@@ -940,7 +842,7 @@ async function sendSnapshot(context: RouteContext): Promise<void> {
   const wantsJson = accept.includes("application/json") && !accept.includes("text/html");
 
   if (wantsJson) {
-    await sendJson(context);
+    await sendJsonSnapshot(context);
     return;
   }
 
@@ -959,19 +861,19 @@ async function sendSnapshot(context: RouteContext): Promise<void> {
  * @returns A promise that resolves after the response ends.
  *
  * @example
- * await sendJson({ request, response, url, requestNumber });
+ * await sendJsonSnapshot({ request, response, url, requestNumber });
  */
-async function sendJson({ request, response, url, requestNumber }: RouteContext): Promise<void> {
+async function sendJsonSnapshot({ request, response, url, requestNumber }: RouteContext): Promise<void> {
   const snapshot = await collectSystemSnapshot(requestNumber);
   const sections = buildSections(request.headers, snapshot);
   const isRedacted = isRedactedView(url);
   const body = toJsonSnapshot(isRedacted ? redactSections(sections) : sections, snapshot, { isRedacted });
 
-  response.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(`${JSON.stringify(body, null, 2)}\n`);
+  sendJson(response, 200, body);
 }
 
-/** The JSON form of the snapshot. Each section is an object, so that `jq` and `diff` can address one value by its key. */
-interface JsonSnapshot {
+/** The JSON form of the snapshot. Each section is an object, so that `jq` and `diff` can address one value by its key. A type alias, so that it is a `JsonValue`. */
+type JsonSnapshot = {
   /** Changes when a key gets a new name or a new meaning. */
   schemaVersion: number;
   collectedAt: string;
@@ -982,7 +884,7 @@ interface JsonSnapshot {
   /** The routes of the on-demand probes. The snapshot has no probe result, because a probe sends requests to other hosts. */
   probes: Record<string, string>;
   sections: Record<string, Record<string, JsonValue>>;
-}
+};
 
 /** The options of `toJsonSnapshot`. */
 interface ToJsonSnapshotOptions {
@@ -1279,21 +1181,6 @@ interface IntegerParameter {
 }
 
 /**
- * Sends a JSON body.
- *
- * @param response The response.
- * @param status The status code.
- * @param body The value to send.
- * @returns Nothing.
- *
- * @example
- * sendJsonBody(response, 200, { sleptMs: 1000 });
- */
-function sendJsonBody(response: ServerResponse, status: number, body: JsonValue): void {
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8" }).end(`${JSON.stringify(body, null, 2)}\n`);
-}
-
-/**
  * Reads an integer query parameter. If the value is not an integer in the limits, the function sends status 400.
  * The function does not change a value to make it fit, because a probe result for a different value than the request is misleading.
  *
@@ -1310,7 +1197,7 @@ function readIntegerParameter({ response, url }: RouteContext, { name, fallback,
   const isValid = Number.isInteger(value) && value >= min && value <= max;
 
   if (!isValid) {
-    sendJsonBody(response, 400, { error: "invalid_parameter", parameter: name, min, max });
+    sendJson(response, 400, { error: "invalid_parameter", parameter: name, min, max });
     return undefined;
   }
 
@@ -1335,7 +1222,7 @@ function startProbe(response: ServerResponse): boolean {
 
   if (retryAfterSeconds !== undefined) {
     response.setHeader("retry-after", retryAfterSeconds);
-    sendJsonBody(response, 429, { error: "rate_limited", retryAfterSeconds, maxProbesPerMinute: MAX_PROBES, maxActiveProbes: MAX_ACTIVE_PROBES });
+    sendJson(response, 429, { error: "rate_limited", retryAfterSeconds, maxProbesPerMinute: MAX_PROBES, maxActiveProbes: MAX_ACTIVE_PROBES });
     return false;
   }
 
@@ -1399,7 +1286,7 @@ async function sendSleepProbe(context: RouteContext): Promise<void> {
   const isComplete = await waitFor(requestedMs, context.response);
 
   if (isComplete) {
-    sendJsonBody(context.response, 200, { requestedMs, sleptMs: Math.round(performance.now() - start), maxMs: MAX_SLEEP_MS });
+    sendJson(context.response, 200, { requestedMs, sleptMs: Math.round(performance.now() - start), maxMs: MAX_SLEEP_MS });
   }
 }
 
@@ -1920,7 +1807,7 @@ async function sendNetworkProbe({ response }: RouteContext): Promise<void> {
     }
   });
 
-  sendJsonBody(response, 200, {
+  sendJson(response, 200, {
     ranAt,
     durationMs: Math.round(performance.now() - start),
     timeoutMs: OUTBOUND_TIMEOUT_MS,
@@ -1955,7 +1842,7 @@ async function sendClockProbe({ response }: RouteContext): Promise<void> {
   if (!hasDate || result.receivedAt === null) {
     const error = result.error ?? "no Date header";
 
-    sendJsonBody(response, 200, { ranAt, target: CLOCK_URL, ok: false, error, skewMs: null, accuracyMs: null, remoteDate: result.date, rows: { clockSkew: `Fail after ${formatCount(result.totalMs)} ms: ${error}` } });
+    sendJson(response, 200, { ranAt, target: CLOCK_URL, ok: false, error, skewMs: null, accuracyMs: null, remoteDate: result.date, rows: { clockSkew: `Fail after ${formatCount(result.totalMs)} ms: ${error}` } });
     return;
   }
 
@@ -1971,7 +1858,7 @@ async function sendClockProbe({ response }: RouteContext): Promise<void> {
     ? `No skew found: ${formatCount(Math.abs(skewMs))} ms ${direction} ${host}, which is in the accuracy of ${formatCount(accuracyMs)} ms`
     : `${formatCount(Math.abs(skewMs))} ms ${direction} ${host} (accuracy ${formatCount(accuracyMs)} ms)`;
 
-  sendJsonBody(response, 200, { ranAt, target: CLOCK_URL, ok: true, error: null, skewMs, accuracyMs, remoteDate: result.date, rows: { clockSkew: text } });
+  sendJson(response, 200, { ranAt, target: CLOCK_URL, ok: true, error: null, skewMs, accuracyMs, remoteDate: result.date, rows: { clockSkew: text } });
 }
 
 // Page rendering
@@ -2536,16 +2423,7 @@ function toRowIds(sectionId: string, rows: Row[]): string[] {
   });
 }
 
-const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (character) => HTML_ESCAPES[character] ?? character);
-}
-
 // System data collection
-
-/** A value that JSON can hold. */
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 /** A label and value pair that the page shows as one table row. */
 interface Row {
@@ -2636,26 +2514,6 @@ async function collectSystemSnapshot(requestNumber: number): Promise<SystemSnaps
 }
 
 /**
- * Formats a byte count with a binary unit.
- *
- * @param bytes The byte count.
- * @returns The formatted value, such as `1.50 GiB`.
- *
- * @example
- * formatBytes(1536); // "1.50 KiB"
- */
-function formatBytes(bytes: number): string {
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  const exponent = Math.min(Math.floor(Math.log2(Math.max(bytes, 1)) / 10), units.length - 1);
-
-  if (exponent === 0) {
-    return `${bytes} B`;
-  }
-
-  return `${(bytes / 1024 ** exponent).toFixed(2)} ${units[exponent]}`;
-}
-
-/**
  * Builds a row for a byte count. The page shows a binary unit, and the JSON output gets the exact count.
  *
  * @param label The label of the row.
@@ -2695,19 +2553,6 @@ function durationRow(label: string, seconds: number): Row {
  */
 function absentRow(label: string, reason: string): Row {
   return { label, value: `Not available: ${reason}`, isAbsent: true };
-}
-
-/**
- * Formats a number with a comma between each group of 3 digits, so that a person can read a large count.
- *
- * @param count The number.
- * @returns The formatted number, with 3 decimal places at most.
- *
- * @example
- * formatCount(17179869184); // "17,179,869,184"
- */
-function formatCount(count: number): string {
-  return count.toLocaleString("en-US", { maximumFractionDigits: 3 });
 }
 
 /**
@@ -3517,21 +3362,4 @@ async function canExecute(path: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/**
- * Formats a duration with days, hours, minutes, and seconds. The text starts at the first unit that is not 0.
- *
- * @param seconds The duration in seconds.
- * @returns The formatted duration.
- *
- * @example
- * formatDuration(3725.4); // "1h 2m 5s"
- * formatDuration(8); // "8s"
- */
-function formatDuration(seconds: number): string {
-  const parts = [`${Math.floor(seconds / 86400)}d`, `${Math.floor((seconds % 86400) / 3600)}h`, `${Math.floor((seconds % 3600) / 60)}m`, `${Math.floor(seconds % 60)}s`];
-  const first = parts.findIndex((part) => !part.startsWith("0"));
-
-  return parts.slice(first === -1 ? parts.length - 1 : first).join(" ");
 }
