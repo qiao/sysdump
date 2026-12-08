@@ -111,7 +111,14 @@ async function send(server: TestServer, { method = "GET", path = "/", headers = 
 
   if (body !== undefined) {
     outgoing.setHeader("content-type", "application/x-www-form-urlencoded");
-    outgoing.setHeader("content-length", Buffer.byteLength(body));
+
+    // If a test set the body length or chunked encoding, keep the header, because the test examines that body form.
+    const hasBodyLength = outgoing.hasHeader("content-length") || outgoing.hasHeader("transfer-encoding");
+
+    if (!hasBodyLength) {
+      outgoing.setHeader("content-length", Buffer.byteLength(body));
+    }
+
     outgoing.write(body);
   }
 
@@ -269,6 +276,30 @@ describe("with a password in the environment", () => {
     const response = await signIn(server, "a".repeat(5000));
 
     assert.equal(response.status, 413);
+    assert.equal(response.headers["set-cookie"], undefined);
+  });
+
+  test("a chunked sign-in with the correct password gives a session", async () => {
+    const response = await signIn(server, PASSWORD, { "transfer-encoding": "chunked" });
+
+    assert.equal(response.status, 303);
+    assert.ok(readSessionCookie(response).pair.length > 0);
+  });
+
+  test("a large chunked sign-in body is refused", async () => {
+    const response = await signIn(server, "a".repeat(5000), { "transfer-encoding": "chunked" });
+
+    assert.equal(response.status, 413);
+    assert.equal(response.headers["set-cookie"], undefined);
+  });
+
+  test("the bytes after a false small Content-Length do not reach the password check", async () => {
+    // The correct password comes after the 4096 bytes that the header declares.
+    const body = `${"a".repeat(4096)}&${new URLSearchParams({ password: PASSWORD })}`;
+    const response = await send(server, { method: "POST", path: "/login", headers: { "content-length": 4096, connection: "close" }, body });
+
+    // The status is 400 or 401, because the HTTP parser can refuse the extra bytes before the password check answers.
+    assert.notEqual(response.status, 303);
     assert.equal(response.headers["set-cookie"], undefined);
   });
 });
