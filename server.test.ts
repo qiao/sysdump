@@ -1066,6 +1066,25 @@ describe("the limit probes", () => {
     assert.equal(close.code, 1009);
   });
 
+  test("a /ws client that does not close its side after the close frame releases the probe", async () => {
+    const headers = Object.entries({ ...UPGRADE_HEADERS, cookie }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
+
+    // 4 connections are the limit of probes at the same time. Each one sends a frame with no mask, so the server sends a close frame.
+    const sockets = Array.from({ length: 4 }, () => connect(server.port, "127.0.0.1"));
+
+    sockets.forEach((socket) => socket.write(`GET /ws HTTP/1.1\r\nHost: localhost:${server.port}\r\n${headers}\r\n`));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    sockets.forEach((socket) => socket.write(Buffer.from([0x81, 0x01, 0x61])));
+
+    // The clients keep their side open. The server closes each connection 1 s after its close frame.
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+
+    const response = await send(server, { path: "/sleep?ms=1", headers: { cookie } });
+
+    sockets.forEach((socket) => socket.destroy());
+    assert.equal(response.status, 200);
+  });
+
   test("/ws refuses a client with no session and a page of a different origin", async () => {
     const withNoSession = openWebSocket(server, {});
     const fromOtherOrigin = openWebSocket(server, { cookie, origin: "https://other.example" });

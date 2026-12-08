@@ -28,6 +28,9 @@ const CLOSE_PROTOCOL = 1002;
 const CLOSE_POLICY = 1008;
 const CLOSE_TOO_LARGE = 1009;
 
+// The time that a client gets to close its side after the close frame of the server.
+const CLOSE_GRACE_MS = 1000;
+
 // The first byte of each frame that the server sends has this bit, which says that the frame is the last frame of its message.
 const FINAL_FRAME = 0x80;
 
@@ -202,4 +205,7 @@ function closeWebSocket(socket: Duplex, code: number): void {
   // Stop the frame reader, because the server must write nothing after the close frame.
   socket.removeAllListeners("data");
   socket.end(Buffer.from([FINAL_FRAME | OPCODE_CLOSE, 2, code >> 8, code & 0xff]));
+
+  // Destroy the socket after a short time, because a client that does not close its side holds the connection and its place in the probe limit.
+  setTimeout(() => socket.destroy(), CLOSE_GRACE_MS).unref();
 }
