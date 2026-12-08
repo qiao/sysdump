@@ -1,7 +1,10 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { getServers } from "node:dns";
+import { lookup } from "node:dns/promises";
 import { constants } from "node:fs";
 import { access, readFile, rm, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
+import { request as httpsRequest } from "node:https";
 import os from "node:os";
 import { type Duplex, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -81,6 +84,22 @@ const WEBSOCKET_CLOSE_TOO_LARGE = 1009;
 const MAX_WEBSOCKET_PAYLOAD_BYTES = 125;
 const MAX_WEBSOCKET_MESSAGES = 100;
 const MAX_WEBSOCKET_MS = 30_000;
+
+// The outbound probes send requests to these hosts. No other route sends a request to a different host after the start.
+// The 2 Cloudflare URLs have IP addresses, so each one tests one IP version with no DNS lookup, and each one reports the egress address.
+const NETWORK_TARGETS: NetworkTarget[] = [
+  { id: "cloudflareIpv4", label: "1.1.1.1 over IPv4", url: "https://1.1.1.1/cdn-cgi/trace", egress: "ipv4" },
+  { id: "cloudflareIpv6", label: "2606:4700:4700::1111 over IPv6", url: "https://[2606:4700:4700::1111]/cdn-cgi/trace", egress: "ipv6" },
+  { id: "google", label: "www.google.com", url: "https://www.google.com/generate_204" },
+];
+const DNS_PROBE_HOST = "www.google.com";
+
+// The clock probe reads the Date header of this URL. The response has no body.
+const CLOCK_URL = "https://www.google.com/generate_204";
+
+// Each outbound request and the DNS lookup stop after this time.
+const OUTBOUND_TIMEOUT_MS = 3000;
+const MAX_OUTBOUND_BODY_CHARACTERS = 4096;
 
 const INCORRECT_MESSAGE = "The password is incorrect.";
 const LOCKED_MESSAGE = "Too many attempts. Try again in 1 minute.";
@@ -242,6 +261,8 @@ const ROUTES: ReadonlyMap<string, Route> = new Map<string, Route>([
   ["/sleep", sendSleepProbe],
   ["/stream", sendStreamProbe],
   ["/size", sendSizeProbe],
+  ["/network", sendNetworkProbe],
+  ["/clock", sendClockProbe],
 ]);
 
 // Reads the password before the server takes requests, and removes it from the data that the page shows.
@@ -1378,6 +1399,300 @@ function closeWebSocket(socket: Duplex, code: number): void {
   // Stop the frame reader, because the server must write nothing after the close frame.
   socket.removeAllListeners("data");
   socket.end(Buffer.from([0x80 | WEBSOCKET_OPCODE_CLOSE, 2, code >> 8, code & 0xff]));
+}
+
+// Outbound probes
+
+/** One HTTPS target of the outbound network probe. */
+interface NetworkTarget {
+  /** The key of the target in the JSON output of the probe. */
+  id: string;
+  /** The label of the row on the page. */
+  label: string;
+  url: string;
+  /** The key of the egress address that the target reports, if the target reports the address of the client. */
+  egress?: "ipv4" | "ipv6";
+}
+
+/** The result of one timed HTTPS request. Each time is in milliseconds, and `null` if the request did not reach that step. */
+interface TimedRequest {
+  ok: boolean;
+  status: number | null;
+  /** The error code, such as `ENETUNREACH`, or `timeout`. */
+  error: string | null;
+  remoteAddress: string | null;
+  /** `null` also for a URL with an IP address, because such a request needs no DNS lookup. */
+  dnsMs: number | null;
+  connectMs: number | null;
+  tlsMs: number | null;
+  firstByteMs: number | null;
+  totalMs: number;
+  /** The `Date` response header. */
+  date: string | null;
+  /** The clock time of this host when the response headers arrived, in milliseconds. */
+  receivedAt: number | null;
+  /** The start of the response body. */
+  body: string;
+}
+
+/**
+ * Sends one HTTPS request on a new connection and measures each step.
+ *
+ * @param url The URL of the target.
+ * @returns The result. The promise does not reject: a failure gives `ok: false` and the error code.
+ *
+ * @example
+ * const result = await timeRequest("https://1.1.1.1/cdn-cgi/trace");
+ * result.totalMs; // 48
+ */
+function timeRequest(url: string): Promise<TimedRequest> {
+  const start = performance.now();
+  const elapsed = () => Math.round(performance.now() - start);
+  const result: TimedRequest = { ok: false, status: null, error: null, remoteAddress: null, dnsMs: null, connectMs: null, tlsMs: null, firstByteMs: null, totalMs: 0, date: null, receivedAt: null, body: "" };
+
+  return new Promise((resolve) => {
+    // A new connection for each request, so that the times include the TCP and the TLS handshake.
+    const outgoing = httpsRequest(url, { agent: false, signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS), headers: { "user-agent": "sysdump" } });
+
+    outgoing.on("socket", (socket) => {
+      socket.once("lookup", () => {
+        result.dnsMs = elapsed();
+      });
+      socket.once("connect", () => {
+        result.connectMs = elapsed() - (result.dnsMs ?? 0);
+        result.remoteAddress = socket.remoteAddress ?? null;
+      });
+      socket.once("secureConnect", () => {
+        result.tlsMs = elapsed() - (result.dnsMs ?? 0) - (result.connectMs ?? 0);
+      });
+    });
+
+    outgoing.on("response", (incoming) => {
+      result.receivedAt = Date.now();
+      result.firstByteMs = elapsed() - (result.dnsMs ?? 0) - (result.connectMs ?? 0) - (result.tlsMs ?? 0);
+      result.status = incoming.statusCode ?? null;
+      result.date = incoming.headers.date ?? null;
+
+      incoming.setEncoding("utf8");
+      incoming.on("data", (chunk: string) => {
+        result.body = `${result.body}${chunk}`.slice(0, MAX_OUTBOUND_BODY_CHARACTERS);
+      });
+      incoming.on("end", () => resolve({ ...result, ok: true, totalMs: elapsed() }));
+    });
+
+    outgoing.on("error", (error) => {
+      const isTimeout = error.name === "TimeoutError" || error.name === "AbortError";
+      const code = "code" in error && typeof error.code === "string" ? error.code : error.name;
+
+      resolve({ ...result, error: isTimeout ? "timeout" : code, totalMs: elapsed() });
+    });
+
+    outgoing.end();
+  });
+}
+
+/**
+ * Formats the result of a timed request as one line for the page.
+ *
+ * @param result The result of `timeRequest`.
+ * @returns The line, such as `Pass in 48 ms (connect 12, TLS 20, first byte 16), status 200`.
+ *
+ * @example
+ * formatTimedRequest(await timeRequest("https://1.1.1.1/cdn-cgi/trace"));
+ */
+function formatTimedRequest(result: TimedRequest): string {
+  if (!result.ok) {
+    return `Fail after ${formatCount(result.totalMs)} ms: ${result.error}`;
+  }
+
+  const steps = [
+    ["DNS", result.dnsMs],
+    ["connect", result.connectMs],
+    ["TLS", result.tlsMs],
+    ["first byte", result.firstByteMs],
+  ].filter(([, ms]) => ms !== null);
+
+  return `Pass in ${formatCount(result.totalMs)} ms (${steps.map(([name, ms]) => `${name} ${ms}`).join(", ")}), status ${result.status}`;
+}
+
+/** The egress address that a Cloudflare trace response reports. */
+interface Egress {
+  ip: string;
+  /** The Cloudflare data center that received the request, as an airport code. It is near the egress point. */
+  dataCenter: string | null;
+  country: string | null;
+}
+
+/**
+ * Reads the egress address from a Cloudflare trace response. The body has one `key=value` pair in each line.
+ *
+ * @param result The result of a request to a `/cdn-cgi/trace` URL.
+ * @returns The egress data, or `null` if the request failed or the body has no address.
+ *
+ * @example
+ * parseEgress(await timeRequest("https://1.1.1.1/cdn-cgi/trace")); // { ip: "203.0.113.7", dataCenter: "SFO", country: "US" }
+ */
+function parseEgress(result: TimedRequest): Egress | null {
+  const fields = new Map(result.body.split("\n").map((line): [string, string] => [line.split("=")[0] ?? "", line.slice(line.indexOf("=") + 1)]));
+  const ip = fields.get("ip");
+
+  if (!result.ok || !ip) {
+    return null;
+  }
+
+  return { ip, dataCenter: fields.get("colo") ?? null, country: fields.get("loc") ?? null };
+}
+
+/**
+ * Formats an egress address as one line for the page.
+ *
+ * @param egress The egress data, or `null`.
+ * @param result The result of the request that gave the egress data.
+ * @returns The line.
+ *
+ * @example
+ * formatEgress({ ip: "203.0.113.7", dataCenter: "SFO", country: "US" }, result); // "203.0.113.7 (Cloudflare data center SFO, country US)"
+ */
+function formatEgress(egress: Egress | null, result: TimedRequest): string {
+  if (!egress) {
+    return `No address: the request failed after ${formatCount(result.totalMs)} ms (${result.error ?? `status ${result.status}`})`;
+  }
+
+  return `${egress.ip} (Cloudflare data center ${egress.dataCenter}, country ${egress.country})`;
+}
+
+/** The result of the DNS lookup of the outbound network probe. */
+interface DnsLookup {
+  host: string;
+  ok: boolean;
+  addresses: string[];
+  error: string | null;
+  ms: number;
+}
+
+/**
+ * Resolves the DNS probe host with the resolver of the operating system, and measures the time.
+ *
+ * @returns The result. The promise does not reject.
+ *
+ * @example
+ * const dns = await timeDnsLookup(); // { host: "www.google.com", ok: true, addresses: ["142.250.72.196"], error: null, ms: 12 }
+ */
+async function timeDnsLookup(): Promise<DnsLookup> {
+  const start = performance.now();
+  const elapsed = () => Math.round(performance.now() - start);
+
+  try {
+    // A lookup has no cancel function, so the timeout wins the race and the lookup ends by itself later.
+    const addresses = await Promise.race([lookup(DNS_PROBE_HOST, { all: true }), sleep(OUTBOUND_TIMEOUT_MS).then(() => Promise.reject(new Error("timeout")))]);
+
+    return { host: DNS_PROBE_HOST, ok: true, addresses: addresses.map((entry) => entry.address), error: null, ms: elapsed() };
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? String(error.code) : String(error instanceof Error ? error.message : error);
+
+    return { host: DNS_PROBE_HOST, ok: false, addresses: [], error: code, ms: elapsed() };
+  }
+}
+
+/**
+ * Runs the outbound network probe: the egress addresses, IPv4 and IPv6 reach, a DNS lookup, and the latency to each target.
+ * The requests leave the host, so the server sends them only for this route.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendNetworkProbe(context); // GET /network
+ */
+async function sendNetworkProbe({ response }: RouteContext): Promise<void> {
+  if (!startProbe(response)) {
+    return;
+  }
+
+  const start = performance.now();
+  const ranAt = new Date().toISOString();
+  const [dns, ...results] = await Promise.all([timeDnsLookup(), ...NETWORK_TARGETS.map((target) => timeRequest(target.url))]);
+  const egressOf = (family: "ipv4" | "ipv6") => {
+    const index = NETWORK_TARGETS.findIndex((target) => target.egress === family);
+    const result = results[index];
+
+    return result ? { egress: parseEgress(result), result } : undefined;
+  };
+  const [ipv4, ipv6] = [egressOf("ipv4"), egressOf("ipv6")];
+
+  const targets = NETWORK_TARGETS.map((target, index): [string, JsonValue] => {
+    const { body: _body, date: _date, receivedAt: _receivedAt, ...timing } = results[index] ?? { ok: false, error: "not run" };
+
+    return [target.id, { url: target.url, ...timing }];
+  });
+
+  // The page shows one line for each row. The keys are the probe names of the rows.
+  const rows: Record<string, string> = {
+    egressIpv4: ipv4 ? formatEgress(ipv4.egress, ipv4.result) : "Not run",
+    egressIpv6: ipv6 ? formatEgress(ipv6.egress, ipv6.result) : "Not run",
+    dns: dns.ok ? `Pass in ${formatCount(dns.ms)} ms: ${dns.addresses.length} addresses for ${dns.host}, the first is ${dns.addresses[0]}` : `Fail after ${formatCount(dns.ms)} ms: ${dns.error}`,
+  };
+
+  NETWORK_TARGETS.forEach((target, index) => {
+    const result = results[index];
+
+    if (result) {
+      rows[target.id] = formatTimedRequest(result);
+    }
+  });
+
+  sendJsonBody(response, 200, {
+    ranAt,
+    durationMs: Math.round(performance.now() - start),
+    timeoutMs: OUTBOUND_TIMEOUT_MS,
+    resolvers: getServers(),
+    egress: { ipv4: ipv4?.egress ? { ...ipv4.egress } : null, ipv6: ipv6?.egress ? { ...ipv6.egress } : null },
+    dns: { ...dns },
+    targets: Object.fromEntries(targets),
+    rows,
+  });
+}
+
+/**
+ * Runs the clock probe: compares the clock of this host with the `Date` header of one HTTPS response.
+ * The header has a resolution of 1 s, so the result has an accuracy of 0.5 s plus half of the response time.
+ *
+ * @param context The request, the response, and the URL.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await sendClockProbe(context); // GET /clock
+ */
+async function sendClockProbe({ response }: RouteContext): Promise<void> {
+  if (!startProbe(response)) {
+    return;
+  }
+
+  const ranAt = new Date().toISOString();
+  const result = await timeRequest(CLOCK_URL);
+  const remoteMs = result.date === null ? Number.NaN : Date.parse(result.date);
+  const hasDate = result.ok && result.receivedAt !== null && !Number.isNaN(remoteMs);
+
+  if (!hasDate || result.receivedAt === null) {
+    const error = result.error ?? "no Date header";
+
+    sendJsonBody(response, 200, { ranAt, target: CLOCK_URL, ok: false, error, skewMs: null, accuracyMs: null, remoteDate: result.date, rows: { clockSkew: `Fail after ${formatCount(result.totalMs)} ms: ${error}` } });
+    return;
+  }
+
+  // The remote host wrote the header between the send of the request and the first byte, so the middle of that time is the best estimate.
+  // The header drops the milliseconds, so the middle of the second is the best estimate of the remote time.
+  const halfResponseMs = (result.firstByteMs ?? 0) / 2;
+  const skewMs = Math.round(result.receivedAt - halfResponseMs - (remoteMs + 500));
+  const accuracyMs = Math.round(500 + halfResponseMs);
+  const direction = skewMs >= 0 ? "ahead of" : "behind";
+  const host = new URL(CLOCK_URL).host;
+  const isInAccuracy = Math.abs(skewMs) <= accuracyMs;
+  const text = isInAccuracy
+    ? `No skew found: ${formatCount(Math.abs(skewMs))} ms ${direction} ${host}, which is in the accuracy of ${formatCount(accuracyMs)} ms`
+    : `${formatCount(Math.abs(skewMs))} ms ${direction} ${host} (accuracy ${formatCount(accuracyMs)} ms)`;
+
+  sendJsonBody(response, 200, { ranAt, target: CLOCK_URL, ok: true, error: null, skewMs, accuracyMs, remoteDate: result.date, rows: { clockSkew: text } });
 }
 
 // Page rendering

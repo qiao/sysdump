@@ -295,6 +295,8 @@ describe("with a password in the environment", () => {
     { method: "GET", path: "/sleep?ms=1" },
     { method: "GET", path: "/stream?ms=0" },
     { method: "GET", path: "/size?bytes=1" },
+    { method: "GET", path: "/network" },
+    { method: "GET", path: "/clock" },
     { method: "GET", path: "/ws", headers: UPGRADE_HEADERS },
     { method: "GET", path: "/", headers: { accept: "application/json" } },
     { method: "GET", path: "/login" },
@@ -675,6 +677,56 @@ describe("the limit probes", () => {
   });
 });
 
+// These tests send real requests to the probe targets. They examine only the shape of the result, so they also pass on a host with no internet access.
+describe("the outbound probes", () => {
+  let server: TestServer;
+  let cookie: string;
+
+  before(async () => {
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD } });
+    cookie = await openSession(server);
+  });
+
+  after(() => server.child.kill());
+
+  test("/network gives the egress addresses, the DNS lookup, and one result for each target", async () => {
+    const response = await send(server, { path: "/network", headers: { cookie } });
+    const body = JSON.parse(response.body);
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.deepEqual(Object.keys(body.egress), ["ipv4", "ipv6"]);
+    assert.equal(typeof body.dns.ok, "boolean");
+    assert.ok(Array.isArray(body.resolvers));
+    assert.deepEqual(Object.keys(body.targets), ["cloudflareIpv4", "cloudflareIpv6", "google"]);
+    Object.values<any>(body.targets).forEach((target) => {
+      assert.equal(typeof target.ok, "boolean");
+      assert.equal(typeof target.totalMs, "number");
+      assert.ok(target.totalMs <= body.timeoutMs + 1000);
+    });
+    assert.deepEqual(Object.keys(body.rows), ["egressIpv4", "egressIpv6", "dns", "cloudflareIpv4", "cloudflareIpv6", "google"]);
+  });
+
+  test("/clock gives the skew as a number, or null with an error", async () => {
+    const response = await send(server, { path: "/clock", headers: { cookie } });
+    const body = JSON.parse(response.body);
+
+    assert.equal(response.status, 200);
+    assert.equal(typeof body.ok, "boolean");
+    assert.equal(typeof body.skewMs, body.ok ? "number" : "object");
+    assert.equal(typeof body.error, body.ok ? "object" : "string");
+    assert.equal(typeof body.rows.clockSkew, "string");
+  });
+
+  test("the page and the JSON output send no outbound request", async () => {
+    // The snapshot has no egress address, because only a probe route sends a request to a different host.
+    const sections = await readSections(server, cookie);
+
+    assert.equal(JSON.stringify(sections).includes("cdn-cgi"), false);
+    assert.equal(sections.network!.egressIpv4, undefined);
+  });
+});
+
 describe("the probe limits", () => {
   let server: TestServer;
   let cookie: string;
@@ -709,7 +761,7 @@ describe("the probe limits", () => {
       assert.equal((await send(server, { path: "/size?bytes=1", headers: { cookie } })).status, 200);
     }
 
-    const refused = await Promise.all(["/size?bytes=1", "/sleep?ms=1", "/stream?ms=0"].map((path) => send(server, { path, headers: { cookie } })));
+    const refused = await Promise.all(["/size?bytes=1", "/sleep?ms=1", "/stream?ms=0", "/network", "/clock"].map((path) => send(server, { path, headers: { cookie } })));
     const socket = openWebSocket(server, { cookie });
 
     refused.forEach((response) => {
