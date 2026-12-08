@@ -1,0 +1,879 @@
+/* The sticky bar, the sticky navigation, and the scroll offset use the same heights.
+   The values are in pixels, because the root element is above the element that defines the spacing tokens. */
+.vbg-custom-page {
+  --sysdump-bar-height: 56px;
+  --sysdump-nav-height: 0px;
+  --sysdump-gutter: max(24px, calc(50vw - 40rem));
+  scroll-padding-top: calc(var(--sysdump-bar-height) + var(--sysdump-nav-height) + 24px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-page {
+    interpolate-size: allow-keywords;
+    scroll-behavior: smooth;
+  }
+}
+
+/* The content shows when the fonts are ready, so that no text changes its size in view. The script sets the attribute.
+   If the script does not run, the animation shows the content after 1 second. */
+.vbg-custom-page:not([data-fonts]) body > * {
+  animation: vbg-custom-show 1ms 1s forwards;
+  visibility: hidden;
+}
+
+@keyframes vbg-custom-show {
+  to {
+    visibility: visible;
+  }
+}
+
+/* The top bar stays in view, so that the filter is one key or one tap away at each scroll position. */
+.vbg-custom-bar {
+  align-items: center;
+  background: var(--vbg-surface-primary);
+  block-size: var(--sysdump-bar-height);
+  border-block-end: 1px solid var(--vbg-border-subtle);
+  display: flex;
+  gap: var(--vbg-space-4);
+  inset-block-start: 0;
+  padding-inline: var(--sysdump-gutter);
+  position: sticky;
+  z-index: 3;
+}
+
+.vbg-custom-brand {
+  color: var(--vbg-text-primary);
+  flex: none;
+  font-weight: var(--vbg-weight-medium);
+  text-decoration: none;
+}
+
+.vbg-custom-filter {
+  flex: 1 1 auto;
+  max-inline-size: 30rem;
+  min-inline-size: 0;
+  position: relative;
+}
+
+/* Keeps room at the end of the field for the match count and the key hint. */
+.vbg-custom-filter input {
+  padding-inline-end: 9.5rem;
+}
+
+.vbg-custom-filter input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.vbg-custom-filter-meta {
+  align-items: center;
+  color: var(--vbg-text-secondary);
+  display: flex;
+  font-size: var(--vbg-type-label);
+  font-variant-numeric: tabular-nums;
+  gap: var(--vbg-space-2);
+  inset-block: 0;
+  inset-inline-end: var(--vbg-space-2);
+  pointer-events: none;
+  position: absolute;
+}
+
+.vbg-custom-filter-meta > * {
+  margin: 0;
+}
+
+.vbg-custom-filter-clear {
+  pointer-events: auto;
+}
+
+/* Small quiet controls: the clear control of the filter, the copy controls of a row, and the control that shows a long value. */
+.vbg-custom-small-button {
+  font-size: var(--vbg-type-label);
+  line-height: var(--vbg-leading-caption);
+  min-height: 0;
+  padding: 2px var(--vbg-space-2);
+}
+
+.vbg-custom-bar-spacer {
+  flex: 1 1 0;
+}
+
+.vbg-custom-jump {
+  flex: none;
+}
+
+.vbg-custom-layout {
+  padding-block-end: var(--vbg-space-16);
+  padding-inline: var(--sysdump-gutter);
+}
+
+.vbg-custom-main {
+  min-inline-size: 0;
+  padding-block-start: var(--vbg-space-8);
+}
+
+/* Section navigation. One list is a sticky sidebar on a wide screen and a sticky row on a narrow screen. */
+.vbg-custom-nav ol {
+  display: grid;
+  isolation: isolate;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  position: relative;
+}
+
+.vbg-custom-nav li {
+  margin: 0;
+}
+
+/* Each item has a fixed height, so that the list has the same height before and after the fonts load. */
+.vbg-custom-nav a {
+  align-items: center;
+  block-size: 30px;
+  border-radius: var(--vbg-radius-small);
+  color: var(--vbg-text-secondary);
+  display: flex;
+  font-size: var(--vbg-type-compact);
+  gap: var(--vbg-space-3);
+  justify-content: space-between;
+  line-height: var(--vbg-leading-compact);
+  padding: 0 var(--vbg-space-3);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.vbg-custom-nav a:hover,
+.vbg-custom-nav a[aria-current="true"] {
+  color: var(--vbg-text-primary);
+}
+
+.vbg-custom-nav a[data-empty="true"] {
+  opacity: 0.5;
+}
+
+.vbg-custom-nav-count {
+  font-size: var(--vbg-type-label);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The marker moves to the section in view. Its position and size come from the script.
+   The selector is as specific as the item selector above, so that the marker stays out of the list flow. */
+.vbg-custom-nav li.vbg-custom-nav-marker {
+  background: var(--vbg-surface-secondary);
+  border: 1px solid var(--vbg-border-subtle);
+  border-radius: var(--vbg-radius-small);
+  block-size: var(--sysdump-marker-height, 0);
+  inline-size: var(--sysdump-marker-width, 0);
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  opacity: var(--sysdump-marker-opacity, 0);
+  pointer-events: none;
+  position: absolute;
+  transform: translate(var(--sysdump-marker-x, 0), var(--sysdump-marker-y, 0));
+  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1), inline-size 180ms cubic-bezier(0.2, 0, 0, 1), opacity 120ms ease;
+  z-index: -1;
+}
+
+.vbg-custom-nav-help {
+  border-block-start: 1px solid var(--vbg-border-subtle);
+  color: var(--vbg-text-secondary);
+  display: grid;
+  font-size: var(--vbg-type-label);
+  gap: var(--vbg-space-2);
+  line-height: var(--vbg-leading-caption);
+  margin-block-start: var(--vbg-space-4);
+  padding: var(--vbg-space-4) var(--vbg-space-3) 0;
+}
+
+.vbg-custom-nav-help > * {
+  margin: 0;
+}
+
+.vbg-custom-nav-help dl {
+  column-gap: var(--vbg-space-3);
+  display: grid;
+  grid-template-columns: auto 1fr;
+  row-gap: var(--vbg-space-1);
+}
+
+.vbg-custom-nav-help dt,
+.vbg-custom-nav-help dd {
+  margin: 0;
+}
+
+@media (min-width: 1000px) {
+  .vbg-custom-layout {
+    align-items: start;
+    column-gap: var(--vbg-space-12);
+    display: grid;
+    grid-template-columns: 13.5rem minmax(0, 1fr);
+  }
+
+  .vbg-custom-nav {
+    inset-block-start: calc(var(--sysdump-bar-height) + var(--vbg-space-8));
+    margin-block-start: var(--vbg-space-8);
+    max-block-size: calc(100dvh - var(--sysdump-bar-height) - var(--vbg-space-12));
+    overflow-y: auto;
+    position: sticky;
+  }
+}
+
+@media (max-width: 999px) {
+  .vbg-custom-page {
+    --sysdump-nav-height: 45px;
+    --sysdump-gutter: 16px;
+  }
+
+  .vbg-custom-bar {
+    gap: var(--vbg-space-2);
+  }
+
+  .vbg-custom-brand,
+  .vbg-custom-key-hint,
+  .vbg-custom-bar-spacer,
+  .vbg-custom-nav-help {
+    display: none;
+  }
+
+  .vbg-custom-filter {
+    max-inline-size: none;
+  }
+
+  .vbg-custom-filter input {
+    padding-inline-end: 6.5rem;
+  }
+
+  /* The row fades at its end, which shows that more sections follow. */
+  .vbg-custom-nav {
+    background: var(--vbg-surface-primary);
+    block-size: var(--sysdump-nav-height);
+    mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
+    border-block-end: 1px solid var(--vbg-border-subtle);
+    inset-block-start: var(--sysdump-bar-height);
+    margin-inline: calc(-1 * var(--sysdump-gutter));
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    position: sticky;
+    scrollbar-width: none;
+    z-index: 2;
+  }
+
+  .vbg-custom-nav ol {
+    display: flex;
+    inline-size: max-content;
+    padding: 6px var(--sysdump-gutter);
+  }
+
+  .vbg-custom-nav a {
+    block-size: 32px;
+    gap: var(--vbg-space-2);
+    white-space: nowrap;
+  }
+}
+
+/* Opening: the title, the view controls, and the facts that a reader looks for first. */
+.vbg-custom-opening {
+  display: grid;
+  gap: var(--vbg-space-6);
+}
+
+.vbg-custom-opening > *,
+.vbg-custom-opening-head > *,
+.vbg-custom-view > * {
+  margin: 0;
+}
+
+.vbg-custom-opening-head {
+  display: grid;
+  gap: var(--vbg-space-2);
+}
+
+.vbg-custom-view {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vbg-space-3) var(--vbg-space-6);
+  justify-content: space-between;
+}
+
+.vbg-custom-view-state {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-compact);
+  line-height: var(--vbg-leading-compact);
+  max-inline-size: 34rem;
+}
+
+.vbg-custom-view-state strong {
+  color: var(--vbg-text-primary);
+  font-weight: var(--vbg-weight-medium);
+}
+
+.vbg-custom-view-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vbg-space-2);
+}
+
+/* These controls are secondary, so on a touch screen they keep the compact height and do not fill the first screen. */
+.vbg-custom-view-actions > * {
+  min-height: 36px;
+}
+
+.vbg-custom-summary {
+  border-block: 1px solid var(--vbg-border-subtle);
+  display: grid;
+  gap: var(--vbg-space-6);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 0;
+  padding-block: var(--vbg-space-6);
+}
+
+@media (min-width: 720px) {
+  .vbg-custom-summary {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.vbg-custom-summary-item {
+  align-content: start;
+  display: grid;
+  gap: var(--vbg-space-1);
+  min-inline-size: 0;
+}
+
+.vbg-custom-summary-item > * {
+  margin: 0;
+}
+
+.vbg-custom-summary-item dt {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-compact);
+  line-height: var(--vbg-leading-compact);
+}
+
+.vbg-custom-summary-value {
+  color: var(--vbg-text-primary);
+  font-size: var(--vbg-type-subsection);
+  font-weight: var(--vbg-weight-heading);
+  letter-spacing: -0.02em;
+  line-height: var(--vbg-leading-subsection);
+}
+
+.vbg-custom-summary-value a {
+  text-decoration: none;
+}
+
+.vbg-custom-summary-value a:hover {
+  text-decoration: underline;
+}
+
+.vbg-custom-summary-detail {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  line-height: var(--vbg-leading-caption);
+}
+
+/* Keeps each summary text on one line, so a long hostname or OS name cannot push the grid out of line. The tables show the full value. */
+.vbg-custom-fit {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sections. Each section is a details element, so a reader can collapse it also with no script. */
+.vbg-custom-section {
+  scroll-margin-top: 0;
+}
+
+.vbg-custom-details > summary {
+  align-items: baseline;
+  cursor: pointer;
+  display: flex;
+  gap: var(--vbg-space-3);
+  list-style: none;
+  padding-block: var(--vbg-space-2);
+}
+
+.vbg-custom-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.vbg-custom-details > summary > * {
+  margin: 0;
+}
+
+/* The chevron points right for a closed section and down for an open section. */
+.vbg-custom-details > summary::before {
+  align-self: center;
+  border-block-end: 1.5px solid var(--vbg-text-secondary);
+  border-inline-end: 1.5px solid var(--vbg-text-secondary);
+  block-size: 0.5rem;
+  content: "";
+  flex: none;
+  inline-size: 0.5rem;
+  margin-inline: 2px var(--vbg-space-1);
+  transform: rotate(-45deg);
+  transition: transform 150ms ease;
+}
+
+.vbg-custom-details[open] > summary::before {
+  transform: rotate(45deg) translate(-2px, -2px);
+}
+
+.vbg-custom-section-count {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  font-variant-numeric: tabular-nums;
+}
+
+.vbg-custom-permalink {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-compact);
+  opacity: 0;
+  text-decoration: none;
+}
+
+.vbg-custom-details > summary:hover .vbg-custom-permalink,
+.vbg-custom-permalink:focus-visible {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-details::details-content {
+    block-size: 0;
+    overflow: clip;
+    transition: block-size 200ms cubic-bezier(0.2, 0, 0, 1), content-visibility 200ms allow-discrete;
+  }
+
+  .vbg-custom-details[open]::details-content {
+    block-size: auto;
+  }
+}
+
+.vbg-custom-section-body {
+  display: grid;
+  gap: var(--vbg-space-4);
+  padding-block-start: var(--vbg-space-2);
+}
+
+.vbg-custom-section-body > * {
+  margin: 0;
+}
+
+/* Gives every table the same column split, so values line up from one section to the next. */
+.vbg-custom-table {
+  border-collapse: collapse;
+  inline-size: 100%;
+  table-layout: fixed;
+}
+
+.vbg-custom-key-col {
+  width: 30%;
+}
+
+/* The key and the value columns use the full width, so the column of the copy controls gets no width. */
+.vbg-custom-value-col {
+  width: 70%;
+}
+
+.vbg-custom-row {
+  position: relative;
+  scroll-margin-top: 0;
+}
+
+@media (min-width: 720px) {
+  /* The page is a lookup table with some hundred rows, so the rows are compact. */
+  .vbg-custom-row > th,
+  .vbg-custom-row > td {
+    padding-block: var(--vbg-space-2);
+    vertical-align: baseline;
+  }
+
+  /* Keeps the end of the value clear of the copy controls, which show above the end of the row. */
+  .vbg-custom-row > .vbg-custom-value {
+    padding-inline-end: 11.5rem;
+  }
+
+  .vbg-custom-row > .vbg-custom-actions {
+    padding: 0;
+  }
+}
+
+/* Values carry the data, so they get the primary color. Keys get the secondary color. */
+.vbg-custom-value {
+  color: var(--vbg-text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.vbg-custom-key {
+  color: var(--vbg-text-secondary);
+  font-weight: var(--vbg-weight-regular);
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+/* Text that is not data: an empty value, the reason for an absent value, and a probe that did not run. */
+.vbg-custom-empty {
+  color: var(--vbg-text-secondary);
+  font-style: italic;
+}
+
+/* Marks the row under the pointer or with the keyboard focus, so the eye can follow it across the gap between key and value. */
+.vbg-custom-row:hover,
+.vbg-custom-row:focus-within {
+  background: var(--vbg-surface-secondary);
+}
+
+/* Each key links to its row, so a reader can copy a deep link. */
+.vbg-custom-anchor {
+  color: inherit;
+  text-decoration: none;
+}
+
+.vbg-custom-anchor:hover {
+  text-decoration: underline;
+}
+
+/* Marks the row that the URL hash points to. The text color also changes, so the mark does not rely on the background alone. */
+.vbg-custom-row:target {
+  background: var(--vbg-border-subtle);
+}
+
+.vbg-custom-row:target .vbg-custom-key {
+  color: var(--vbg-text-primary);
+}
+
+@keyframes vbg-custom-flash {
+  from {
+    background: var(--vbg-border-strong);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-row:target {
+    animation: vbg-custom-flash 900ms ease-out;
+  }
+}
+
+/* A long value shows 4 lines. The control below it shows the full value. */
+.vbg-custom-clamp {
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  display: -webkit-box;
+  overflow: hidden;
+}
+
+.vbg-custom-clamp[data-open="true"] {
+  display: block;
+}
+
+.vbg-custom-more {
+  margin-block-start: var(--vbg-space-2);
+}
+
+/* A probe value keeps the height of 2 lines, so a result that arrives later moves no content. The title holds the full text. */
+.vbg-custom-reserved {
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  block-size: 2lh;
+  display: -webkit-box;
+  overflow: hidden;
+}
+
+/* The copy controls of a row. On a wide screen they show at the end of the row for the pointer and the keyboard focus, so they use no column. */
+.vbg-custom-actions {
+  border: 0;
+  display: flex;
+  gap: var(--vbg-space-1);
+  inset-block-start: 6px;
+  inset-inline-end: var(--vbg-space-2);
+  opacity: 0;
+  padding: 0;
+  position: absolute;
+  width: auto;
+}
+
+.vbg-custom-row:hover .vbg-custom-actions,
+.vbg-custom-row:focus-within .vbg-custom-actions {
+  opacity: 1;
+}
+
+.vbg-custom-copy[data-copied="true"] {
+  border-color: var(--vbg-border-strong);
+}
+
+@media (max-width: 719px) {
+  /* On a narrow screen the key is above its value, and the copy controls are at the end of the key line. */
+  .vbg-custom-table,
+  .vbg-custom-table tbody {
+    display: block;
+  }
+
+  .vbg-custom-table colgroup {
+    display: none;
+  }
+
+  .vbg-custom-row {
+    align-items: center;
+    border-block-end: 1px solid var(--vbg-border-subtle);
+    column-gap: var(--vbg-space-2);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-block: var(--vbg-space-3);
+  }
+
+  .vbg-custom-row > * {
+    border: 0;
+    padding: 0;
+  }
+
+  .vbg-custom-key {
+    font-size: var(--vbg-type-label);
+    line-height: var(--vbg-leading-caption);
+  }
+
+  .vbg-custom-value {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    margin-block-start: var(--vbg-space-1);
+  }
+
+  .vbg-custom-actions {
+    opacity: 1;
+    position: static;
+  }
+
+  /* Each row shows its copy controls on a narrow screen, so the controls are small and have the secondary color. The data stays the first thing that the eye finds. */
+  .vbg-custom-copy {
+    color: var(--vbg-text-secondary);
+    min-height: 28px;
+  }
+}
+
+/* On a touch screen there is no pointer hover, so the copy controls always show. */
+@media (hover: none) {
+  .vbg-custom-actions {
+    opacity: 1;
+  }
+}
+
+/* On-demand probes. The status line keeps 2 lines, so a result that arrives later moves no content. */
+.vbg-custom-probe {
+  display: grid;
+  gap: var(--vbg-space-3);
+}
+
+.vbg-custom-probe > *,
+.vbg-custom-probe-text > * {
+  margin: 0;
+}
+
+.vbg-custom-probe-text {
+  display: grid;
+  gap: var(--vbg-space-1);
+}
+
+.vbg-custom-probe-controls {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--vbg-space-3);
+}
+
+.vbg-custom-probe-controls .vbg-field {
+  inline-size: 12rem;
+}
+
+.vbg-custom-probe-status {
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  block-size: calc(2 * var(--vbg-leading-compact));
+  color: var(--vbg-text-secondary);
+  display: -webkit-box;
+  font-size: var(--vbg-type-compact);
+  line-height: var(--vbg-leading-compact);
+  overflow: hidden;
+}
+
+.vbg-custom-probe-status[data-state="pass"],
+.vbg-custom-probe-status[data-state="fail"] {
+  color: var(--vbg-text-primary);
+}
+
+.vbg-custom-probes {
+  display: grid;
+  gap: var(--vbg-space-8);
+}
+
+.vbg-custom-probes > .vbg-custom-probe + .vbg-custom-probe {
+  border-block-start: 1px solid var(--vbg-border-subtle);
+  padding-block-start: var(--vbg-space-8);
+}
+
+@media (min-width: 720px) {
+  .vbg-custom-probes > .vbg-custom-probe {
+    column-gap: var(--vbg-space-8);
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .vbg-custom-probes .vbg-custom-probe-status {
+    grid-column: 1 / -1;
+  }
+}
+
+/* The text that shows when no row matches the filter. */
+.vbg-custom-no-match {
+  color: var(--vbg-text-secondary);
+  padding-block: var(--vbg-space-12);
+}
+
+/* Jump dialog. */
+.vbg-custom-palette {
+  background: var(--vbg-surface-primary);
+  border: 1px solid var(--vbg-border-default);
+  border-radius: var(--vbg-radius);
+  color: var(--vbg-text-primary);
+  inline-size: min(40rem, calc(100vw - 2 * var(--vbg-space-4)));
+  inset-block-start: 12dvh;
+  margin-block: 0;
+  max-block-size: min(34rem, 76dvh);
+  overflow: hidden;
+  padding: 0;
+}
+
+.vbg-custom-palette[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.vbg-custom-palette::backdrop {
+  background: color-mix(in srgb, var(--vbg-surface-contrast) 55%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vbg-custom-palette[open] {
+    transition: opacity 140ms ease, transform 140ms ease;
+
+    @starting-style {
+      opacity: 0;
+      transform: translateY(-6px);
+    }
+  }
+}
+
+.vbg-custom-palette-field {
+  border-block-end: 1px solid var(--vbg-border-subtle);
+  flex: none;
+  padding: var(--vbg-space-3);
+}
+
+.vbg-custom-palette-list {
+  flex: 1 1 auto;
+  list-style: none;
+  margin: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--vbg-space-2);
+}
+
+.vbg-custom-palette-option {
+  border-radius: var(--vbg-radius-small);
+  cursor: pointer;
+  display: grid;
+  gap: 0 var(--vbg-space-3);
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin: 0;
+  padding: var(--vbg-space-2) var(--vbg-space-3);
+}
+
+.vbg-custom-palette-option[aria-selected="true"] {
+  background: var(--vbg-surface-secondary);
+  outline: 1px solid var(--vbg-border-default);
+}
+
+.vbg-custom-palette-option > * {
+  margin: 0;
+}
+
+.vbg-custom-palette-meta {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  line-height: var(--vbg-leading-caption);
+}
+
+.vbg-custom-palette-value {
+  color: var(--vbg-text-secondary);
+  font-size: var(--vbg-type-label);
+  grid-column: 1 / -1;
+  line-height: var(--vbg-leading-caption);
+}
+
+.vbg-custom-palette-foot {
+  border-block-start: 1px solid var(--vbg-border-subtle);
+  color: var(--vbg-text-secondary);
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  font-size: var(--vbg-type-label);
+  gap: var(--vbg-space-2) var(--vbg-space-4);
+  line-height: var(--vbg-leading-caption);
+  margin: 0;
+  padding: var(--vbg-space-2) var(--vbg-space-4);
+}
+
+/* Confirms an action, such as a copy. The text is also a live region for a screen reader. */
+.vbg-custom-toast {
+  background: var(--vbg-surface-contrast);
+  border-radius: var(--vbg-radius-small);
+  color: var(--vbg-text-on-contrast);
+  font-size: var(--vbg-type-compact);
+  inline-size: fit-content;
+  inset-block-end: var(--vbg-space-6);
+  inset-inline: 0;
+  line-height: var(--vbg-leading-compact);
+  margin: 0 auto;
+  max-inline-size: calc(100vw - 2 * var(--vbg-space-4));
+  opacity: 0;
+  padding: var(--vbg-space-2) var(--vbg-space-3);
+  pointer-events: none;
+  position: fixed;
+  transform: translateY(4px);
+  transition: opacity 140ms ease, transform 140ms ease;
+  z-index: 5;
+}
+
+.vbg-custom-toast[data-visible="true"] {
+  opacity: 1;
+  transform: none;
+}
+
+/* The control that goes back to the top shows after the reader scrolls down. It is fixed, so it moves no content. */
+.vbg-custom-top {
+  gap: var(--vbg-space-2);
+  inset-block-end: var(--vbg-space-6);
+  inset-inline-end: max(var(--vbg-space-4), calc(var(--sysdump-gutter) - var(--vbg-space-16)));
+  opacity: 0;
+  pointer-events: none;
+  position: fixed;
+  transition: opacity 140ms ease;
+  z-index: 4;
+}
+
+.vbg-custom-top[data-visible="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (max-width: 999px) {
+  /* On a narrow screen the control shows only the arrow, so that it covers less of the content. */
+  .vbg-custom-top {
+    inline-size: 40px;
+    min-height: 40px;
+    padding: 0;
+  }
+
+  .vbg-custom-top-text {
+    display: none;
+  }
+}
