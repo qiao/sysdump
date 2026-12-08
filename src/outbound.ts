@@ -5,13 +5,14 @@ import { lookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { MAX_OUTBOUND_BODY_CHARACTERS, OUTBOUND_TIMEOUT_MS } from "./config.ts";
+import type { ProbePanel, Row } from "./collect.ts";
+import { MAX_OUTBOUND_BODY_CHARACTERS, NOT_RUN_TEXT, OUTBOUND_TIMEOUT_MS } from "./config.ts";
 import { formatCount, parseFields, toErrorCode } from "./text.ts";
 import { startProbe, startTimer } from "./probes.ts";
 import { sendJson, type RouteContext } from "./respond.ts";
 
 /** One HTTPS target of the outbound network probe. */
-export interface NetworkTarget {
+interface NetworkTarget {
   /** The key of the target in the JSON output of the probe, and the probe name of its row on the page. */
   id: string;
   /** The label of the row on the page. */
@@ -68,9 +69,50 @@ const CLOUDFLARE_IPV6: NetworkTarget = { id: "cloudflareIpv6", label: "2606:4700
 const GOOGLE: NetworkTarget = { id: "google", label: "www.google.com", url: "https://www.google.com/generate_204" };
 
 // The targets of the outbound network probe, in the order of their rows on the page.
-export const NETWORK_TARGETS: NetworkTarget[] = [CLOUDFLARE_IPV4, CLOUDFLARE_IPV6, GOOGLE];
-export const DNS_PROBE_HOST = "www.google.com";
-export const CLOCK_URL = GOOGLE.url;
+const NETWORK_TARGETS = [CLOUDFLARE_IPV4, CLOUDFLARE_IPV6, GOOGLE];
+const DNS_PROBE_HOST = "www.google.com";
+const CLOCK_URL = GOOGLE.url;
+
+// The hosts of the targets, with no brackets around an IPv6 address.
+const TARGET_HOSTS = NETWORK_TARGETS.map((target) => new URL(target.url).hostname.replace(/^\[|\]$/g, "")).join(", ");
+
+/** The control of the "Outbound network" section that runs the outbound network probe. */
+export const OUTBOUND_PROBE: ProbePanel = {
+  route: "/network",
+  action: "Run the outbound probe",
+  description: `The probe sends ${NETWORK_TARGETS.length} HTTPS requests from this host to ${TARGET_HOSTS}, and 1 DNS lookup. Cloudflare reports the egress address. Each request stops after ${OUTBOUND_TIMEOUT_MS / 1000} s. The page sends no request to a different host until you run the probe.`,
+};
+
+/** The control of the "Clock" section that runs the clock probe. */
+export const CLOCK_PROBE: ProbePanel = {
+  route: "/clock",
+  action: "Measure the clock skew",
+  description: `The probe sends 1 HTTPS request from this host to ${new URL(CLOCK_URL).hostname} and compares its Date header with the clock of this host. The header has a resolution of 1 s, so the accuracy is approximately 0.5 s.`,
+};
+
+/** The row of the "Clock" section that the clock probe fills. */
+export const CLOCK_SKEW_ROW: Row = { label: "Clock skew", value: NOT_RUN_TEXT, probe: "clockSkew" };
+
+/**
+ * Builds the rows of the "Outbound network" section: the DNS resolvers, and one row for each result of the outbound network probe.
+ * A probe row has no data until the reader runs the probe, because the page sends no request to a different host by itself.
+ *
+ * @returns The rows. The probe name of each probe row is a key of `rows` in the JSON result of `/network`.
+ *
+ * @example
+ * getOutbound()[1]; // { label: "Egress IPv4", value: "Not run", probe: "egressIpv4" }
+ */
+export function getOutbound(): Row[] {
+  const resolvers = getServers();
+
+  return [
+    { label: "DNS resolvers", value: resolvers.join(", ") || "None", raw: resolvers },
+    { label: "Egress IPv4", value: NOT_RUN_TEXT, probe: "egressIpv4" },
+    { label: "Egress IPv6", value: NOT_RUN_TEXT, probe: "egressIpv6" },
+    { label: `DNS lookup of ${DNS_PROBE_HOST}`, value: NOT_RUN_TEXT, probe: "dns" },
+    ...NETWORK_TARGETS.map((target) => ({ label: target.label, value: NOT_RUN_TEXT, probe: target.id })),
+  ];
+}
 
 /**
  * Runs the outbound network probe: the egress addresses, IPv4 and IPv6 reach, a DNS lookup, and the latency to each target.
