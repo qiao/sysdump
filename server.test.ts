@@ -850,6 +850,37 @@ describe("the system sections on a host with no Linux system files", () => {
   });
 });
 
+describe("a user ID with no entry in the user database", () => {
+  let server: TestServer;
+  let directory: string;
+
+  before(async () => {
+    directory = await mkdtemp(join(tmpdir(), "sysdump-test-preload-"));
+
+    // `os.userInfo` throws in a container that runs with an arbitrary user ID, such as `docker run --user 12345`.
+    // The test cannot change its user ID, so this module makes the function throw.
+    const preload = join(directory, "fail-user-info.mjs");
+    await writeFile(preload, 'import os from "node:os";\n\nos.userInfo = () => {\n  throw new Error("The user ID has no entry");\n};\n');
+
+    server = await startServer({ env: { SYSDUMP_PASSWORD: PASSWORD, NODE_OPTIONS: `--import=${preload}` } });
+  });
+
+  after(async () => {
+    server.child.kill();
+    await rm(directory, { recursive: true });
+  });
+
+  test("the JSON output gives null for the user and has the other process data", async () => {
+    const response = await send(server, { path: "/json", headers: { cookie: await openSession(server) } });
+    const { process: processSection } = JSON.parse(response.body).sections;
+
+    assert.equal(response.status, 200);
+    assert.equal(processSection.user, null);
+    assert.equal(processSection.shell, null);
+    assert.equal(typeof processSection.pid, "number");
+  });
+});
+
 describe("the limit probes", () => {
   let server: TestServer;
   let cookie: string;

@@ -5293,14 +5293,15 @@ function getClock(): Row[] {
 }
 
 function getProcess(): Row[] {
-  const user = os.userInfo();
+  const user = readUserInfo();
+  const noUserReason = "the user ID has no entry in the user database";
   const resources = process.resourceUsage();
 
   return [
     { label: "PID", value: String(process.pid), raw: process.pid },
     { label: "Parent PID", value: String(process.ppid), raw: process.ppid },
-    { label: "User", value: `${user.username} (uid ${user.uid}, gid ${user.gid})` },
-    { label: "Shell", value: user.shell ?? "none" },
+    user ? { label: "User", value: `${user.username} (uid ${user.uid}, gid ${user.gid})` } : absentRow("User", noUserReason),
+    user ? { label: "Shell", value: user.shell ?? "none" } : absentRow("Shell", noUserReason),
     { label: "Working directory", value: process.cwd() },
     { label: "Executable", value: process.execPath },
     { label: "Arguments", value: process.argv.join(" "), raw: process.argv },
@@ -5312,6 +5313,22 @@ function getProcess(): Row[] {
     { label: "Voluntary context switches", value: formatCount(resources.voluntaryContextSwitches), raw: resources.voluntaryContextSwitches },
     { label: "Involuntary context switches", value: formatCount(resources.involuntaryContextSwitches), raw: resources.involuntaryContextSwitches },
   ];
+}
+
+/**
+ * Reads the user of the process from the user database of the host.
+ *
+ * @returns The user, or `undefined` if the user ID has no entry. A container that runs with an arbitrary user ID, such as `docker run --user 12345`, has no entry.
+ *
+ * @example
+ * readUserInfo()?.username; // "node"
+ */
+function readUserInfo() {
+  try {
+    return os.userInfo();
+  } catch {
+    return undefined;
+  }
 }
 
 // The device files and the driver file that show a GPU on Linux.
