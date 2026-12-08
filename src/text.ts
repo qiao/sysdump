@@ -102,3 +102,24 @@ export function parseFields(text: string, separator: string): [string, string][]
       return [line.slice(0, index), line.slice(index + separator.length).trim()];
     });
 }
+
+/**
+ * Makes each name of a list unique. A name that repeats, such as the name of a network interface, gets a numeric suffix.
+ *
+ * @param names The names.
+ * @returns The names in the same order, where the second use of a name has the suffix `-2`, the third use `-3`.
+ *
+ * @example
+ * toUniqueNames(["lo", "eth0", "eth0"]); // ["lo", "eth0", "eth0-2"]
+ */
+export function toUniqueNames(names: string[]): string[] {
+  const counts = new Map<string, number>();
+
+  return names.map((name) => {
+    const count = (counts.get(name) ?? 0) + 1;
+
+    counts.set(name, count);
+
+    return count === 1 ? name : `${name}-${count}`;
+  });
+}

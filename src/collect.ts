@@ -138,6 +138,20 @@ export function markListening(): void {
 }
 
 /**
+ * Returns the rows of a section that hold data. A probe row has no data until the reader runs the probe in the page,
+ * so the JSON output and the Markdown output leave it out.
+ *
+ * @param section The section.
+ * @returns The rows with no probe row.
+ *
+ * @example
+ * getDataRows(clockSection).some((row) => row.label === "Clock skew"); // false
+ */
+export function getDataRows(section: Section): Row[] {
+  return section.rows.filter((row) => row.probe === undefined);
+}
+
+/**
  * Finds the machine value of a row, if the value is a number.
  *
  * @param rows The rows of one section.
