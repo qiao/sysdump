@@ -63,7 +63,7 @@ export interface Snapshot {
   sections: Section[];
 }
 
-// The ID of this process. A platform that starts a second instance gives a different ID and a lower request count.
+/** The ID of this process. A platform that starts a second instance gives a different ID and a lower request count. */
 export const INSTANCE_ID = randomBytes(6).toString("hex");
 
 // The times of the life of this process in milliseconds, and the count of its requests.

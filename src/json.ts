@@ -10,7 +10,7 @@ import { toUniqueNames } from "./text.ts";
  * The JSON form of the snapshot. Each section is an object, so that `jq` and `diff` can address one value by its key.
  * A type alias, so that it is a `JsonValue`.
  */
-export type JsonSnapshot = {
+type JsonSnapshot = {
   /** Changes when a key gets a new name or a new meaning. */
   schemaVersion: number;
   collectedAt: string;

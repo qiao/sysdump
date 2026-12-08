@@ -10,7 +10,7 @@ import { takeSlot, type WindowCounter } from "./rate-limit.ts";
 import { sendText } from "./respond.ts";
 
 /** The keys that the server derives from the password. The server does not keep the password. */
-export interface Credentials {
+interface Credentials {
   /** The server compares this key with the key of each sign-in attempt. */
   verifier: Buffer;
   /** Signs the session cookie. A new password gives a new key, so the old sessions stop. */
@@ -26,13 +26,13 @@ export interface SignInStyles {
 }
 
 /** The options of `signIn`. */
-export interface SignInOptions {
+interface SignInOptions {
   credentials: Credentials;
   styles: SignInStyles;
 }
 
 /** The options of `sendSignInPage`. */
-export interface SendSignInPageOptions {
+interface SendSignInPageOptions {
   status: number;
   /** The error message, if the last attempt failed. */
   message?: string;

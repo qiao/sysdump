@@ -8,7 +8,7 @@ import { buildSummary, type SummaryItem } from "./summary.ts";
 import { escapeHtml, formatBytes, formatCount, toUniqueNames } from "./text.ts";
 
 /** The state of the page that the URL holds, so that a link gives the same view to a second reader. */
-export interface PageView {
+interface PageView {
   /** `true` if the secret values show as `[redacted]`. */
   isRedacted: boolean;
   /** The filter text. The page shows only the rows that have this text. */

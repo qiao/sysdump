@@ -36,6 +36,9 @@ interface SendOptions {
   body?: string;
 }
 
+/** The sections of the JSON output. The tests examine the type of each value, so the values have the type that `JSON.parse` gives. */
+type JsonSections = Record<string, Record<string, any>>;
+
 /** The parts of a response that the tests examine. */
 interface TestResponse {
   status: number;
@@ -209,7 +212,7 @@ const UPGRADE_HEADERS = { connection: "Upgrade", upgrade: "websocket", "sec-webs
  * @example
  * const { arrivals } = await readChunks(server, "/stream?ms=300&interval=100", cookie);
  */
-async function readChunks(server: TestServer, path: string, cookie: string): Promise<{ status: number; lines: string[]; arrivals: number[] }> {
+async function readChunks(server: TestServer, path: string, cookie: string) {
   const outgoing = request({ host: "127.0.0.1", port: server.port, path, headers: { host: `localhost:${server.port}`, cookie } }).end();
   const [incoming] = await once(outgoing, "response");
   const arrivals: number[] = [];
@@ -235,7 +238,7 @@ async function readChunks(server: TestServer, path: string, cookie: string): Pro
  * const { socket, opened } = openWebSocket(server, { cookie });
  * assert.equal(await opened, "open");
  */
-function openWebSocket(server: TestServer, headers: Record<string, string>): { socket: InstanceType<typeof WebSocket>; opened: Promise<string> } {
+function openWebSocket(server: TestServer, headers: Record<string, string>) {
   const socket = new WebSocket(`ws://localhost:${server.port}/ws`, { headers });
   const opened = new Promise<string>((resolve) => {
     socket.addEventListener("open", () => resolve("open"));
@@ -278,7 +281,7 @@ async function makeSystemRoot(files: Record<string, string>): Promise<string> {
  * const sections = await readSections(server, cookie);
  * sections.memory.total; // 17179869184
  */
-async function readSections(server: TestServer, cookie: string): Promise<Record<string, Record<string, any>>> {
+async function readSections(server: TestServer, cookie: string): Promise<JsonSections> {
   return JSON.parse((await send(server, { path: "/json", headers: { cookie } })).body).sections;
 }
 
@@ -320,7 +323,7 @@ async function signIn(server: TestServer, password: string, headers: OutgoingHtt
  * @example
  * const { pair } = readSessionCookie(await signIn(server, "example-password-0001"));
  */
-function readSessionCookie(response: TestResponse): { setCookie: string; pair: string } {
+function readSessionCookie(response: TestResponse) {
   const [setCookie = ""] = response.headers["set-cookie"] ?? [];
   const [pair = ""] = setCookie.split(";");
 
@@ -555,7 +558,7 @@ describe("the JSON output", () => {
     const [first, second] = await Promise.all([1, 2].map(() => send(server, { path: "/json", headers: { cookie } })));
     const keysOf = (response: TestResponse) => Object.entries(JSON.parse(response.body).sections).map(([id, rows]) => [id, Object.keys(Object(rows))]);
 
-    assert.deepEqual(keysOf(first!), keysOf(second!));
+    assert.deepEqual(keysOf(first), keysOf(second));
   });
 
   test("an Accept header for JSON on / gives the JSON output", async () => {
@@ -635,9 +638,9 @@ describe("the redacted view", () => {
     const [page, json] = await Promise.all(["/", "/json"].map((path) => send(server, { path, headers: { ...headers, cookie } })));
 
     [page, json].forEach((response) => {
-      [secrets.byName, secrets.urlPassword, secrets.bearer, secrets.cookie, secrets.jwt, secrets.hex].forEach((secret) => assert.ok(response!.body.includes(secret)));
+      [secrets.byName, secrets.urlPassword, secrets.bearer, secrets.cookie, secrets.jwt, secrets.hex].forEach((secret) => assert.ok(response.body.includes(secret)));
     });
-    assert.equal(JSON.parse(json!.body).redacted, false);
+    assert.equal(JSON.parse(json.body).redacted, false);
   });
 
   test("the redacted JSON output says that it is redacted and keeps the keys", async () => {
@@ -675,7 +678,7 @@ describe("the page", () => {
    * @example
    * countRows(page.body); // { shown: 2, hidden: 270 }
    */
-  function countRows(html: string): { shown: number; hidden: number } {
+  function countRows(html: string) {
     const rows = html.match(/<tr [^>]*data-row[^>]*>/g) ?? [];
     const hidden = rows.filter((row) => row.includes(" hidden")).length;
 
@@ -783,8 +786,8 @@ describe("the instance data", () => {
   test("the first request of an instance is a cold start, and the next request is warm", async () => {
     // The 2 servers have the same password, so the cookie of the first server is valid on the second server, as on a platform that scales out.
     const cookie = await openSession(first);
-    const cold = (await readSections(second, cookie)).instance!;
-    const warm = (await readSections(second, cookie)).instance!;
+    const cold = (await readSections(second, cookie)).instance;
+    const warm = (await readSections(second, cookie)).instance;
 
     assert.equal(cold.startType, "cold");
     assert.equal(cold.requestCount, 1);
@@ -798,14 +801,14 @@ describe("the instance data", () => {
     const cookie = await openSession(first);
     const [one, two] = await Promise.all([first, second].map((server) => readSections(server, cookie)));
 
-    assert.notEqual(one!.instance!.instanceId, two!.instance!.instanceId);
+    assert.notEqual(one.instance.instanceId, two.instance.instanceId);
   });
 });
 
 describe("the system sections on a Linux container", () => {
   let server: TestServer;
   let root: string;
-  let sections: Record<string, Record<string, any>>;
+  let sections: JsonSections;
 
   before(async () => {
     root = await makeSystemRoot(LINUX_FILES);
@@ -819,14 +822,14 @@ describe("the system sections on a Linux container", () => {
   });
 
   test("the container section gives the cgroup limits as numbers", () => {
-    const container = sections.container!;
+    const container = sections.container;
 
     assert.equal(container.containerRuntime, "docker");
     assert.equal(container.cgroupVersion, 2);
     assert.equal(container.cgroupPath, "/app");
     assert.equal(container.cpuQuota, 0.5);
     assert.equal(container.cgroupMemoryLimit, 268435456);
-    assert.equal(sections.memory!.memoryLimit, 268435456);
+    assert.equal(sections.memory.memoryLimit, 268435456);
     assert.equal(container.memoryInUse, 1048576);
     assert.equal(container.swapLimit, null);
     assert.equal(container.processLimit, 1024);
@@ -845,7 +848,7 @@ describe("the system sections on a Linux container", () => {
   });
 
   test("the security section decodes seccomp and the capabilities", () => {
-    const security = sections.security!;
+    const security = sections.security;
 
     assert.equal(security.seccompMode, 2);
     assert.equal(security.noNewPrivileges, true);
@@ -855,15 +858,15 @@ describe("the system sections on a Linux container", () => {
   });
 
   test("the filesystem section gives the mount mode of the root", () => {
-    assert.equal(sections.filesystem!.rootMount, "ro");
+    assert.equal(sections.filesystem.rootMount, "ro");
   });
 
   test("the runtime section finds the GPU device file", () => {
-    assert.deepEqual(sections.runtime!.gpu, ["/dev/nvidia0"]);
+    assert.deepEqual(sections.runtime.gpu, ["/dev/nvidia0"]);
   });
 
   test("the OS section reads the release file", () => {
-    assert.equal(sections.os!.PRETTY_NAME, "Example Linux 1");
+    assert.equal(sections.os.PRETTY_NAME, "Example Linux 1");
   });
 });
 
@@ -886,15 +889,15 @@ describe("the system sections on a host with no Linux system files", () => {
   test("each value with no source is null in the JSON output", async () => {
     const { container, security, filesystem } = await readSections(server, cookie);
 
-    ["cgroupVersion", "cpuQuota", "cgroupMemoryLimit", "hypervisorHint", "pid1"].forEach((key) => assert.equal(container![key], null));
-    ["seccompMode", "effectiveCapabilities"].forEach((key) => assert.equal(security![key], null));
-    assert.equal(filesystem!.rootMount, null);
-    assert.equal(typeof security!.userId, "number");
+    ["cgroupVersion", "cpuQuota", "cgroupMemoryLimit", "hypervisorHint", "pid1"].forEach((key) => assert.equal(container[key], null));
+    ["seccompMode", "effectiveCapabilities"].forEach((key) => assert.equal(security[key], null));
+    assert.equal(filesystem.rootMount, null);
+    assert.equal(typeof security.userId, "number");
   });
 
   test("the test write passes in the temporary directory and leaves no file", async () => {
     const { filesystem } = await readSections(server, cookie);
-    const entry = filesystem![tmpdir()];
+    const entry = filesystem[tmpdir()];
     const leftovers = (await readdir(tmpdir())).filter((name) => name.startsWith(".sysdump-write-test-"));
 
     assert.equal(entry.isWritable, true);
@@ -906,12 +909,12 @@ describe("the system sections on a host with no Linux system files", () => {
   test("the binaries section finds a program in PATH and gives null for a program that PATH does not have", async () => {
     const { binaries, clock, runtime } = await readSections(server, cookie);
 
-    assert.equal(binaries!.node, process.execPath);
-    assert.equal(binaries!["nvidia-smi"], null);
-    assert.equal(typeof clock!.timeZone, "string");
-    assert.equal(typeof clock!.utcOffset, "number");
-    assert.equal(typeof runtime!.v8HeapLimit, "number");
-    assert.ok(Array.isArray(runtime!.execArguments));
+    assert.equal(binaries.node, process.execPath);
+    assert.equal(binaries["nvidia-smi"], null);
+    assert.equal(typeof clock.timeZone, "string");
+    assert.equal(typeof clock.utcOffset, "number");
+    assert.equal(typeof runtime.v8HeapLimit, "number");
+    assert.ok(Array.isArray(runtime.execArguments));
   });
 });
 
@@ -974,7 +977,7 @@ describe("the limit probes", () => {
     assert.equal(status, 200);
     assert.deepEqual(chunks.map((chunk) => chunk.chunk), [1, 2, 3, 4]);
     assert.ok(chunks.every((chunk) => chunk.of === 4 && typeof chunk.elapsedMs === "number"));
-    assert.ok(arrivals.at(-1)! - arrivals[0]! >= 200);
+    assert.ok(arrivals[arrivals.length - 1] - arrivals[0] >= 200);
   });
 
   test("/size sends a body of the requested size", async () => {
@@ -1060,7 +1063,9 @@ describe("the outbound probes", () => {
     assert.equal(typeof body.dns.ok, "boolean");
     assert.ok(Array.isArray(body.resolvers));
     assert.deepEqual(Object.keys(body.targets), ["cloudflareIpv4", "cloudflareIpv6", "google"]);
-    Object.values<any>(body.targets).forEach((target) => {
+    Object.keys(body.targets).forEach((id) => {
+      const target = body.targets[id];
+
       assert.equal(typeof target.ok, "boolean");
       assert.equal(typeof target.totalMs, "number");
       assert.ok(target.totalMs <= body.timeoutMs + 1000);
@@ -1084,7 +1089,7 @@ describe("the outbound probes", () => {
     const sections = await readSections(server, cookie);
 
     assert.equal(JSON.stringify(sections).includes("cdn-cgi"), false);
-    assert.equal(sections.network!.egressIpv4, undefined);
+    assert.equal(sections.network.egressIpv4, undefined);
   });
 });
 

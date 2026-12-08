@@ -8,12 +8,13 @@ import { STYLE_DOWNLOAD_TIMEOUT_MS } from "./config.ts";
 import type { SignInStyles } from "./sign-in.ts";
 
 /** One file that the server serves to a client with a session. */
-export interface Asset {
+interface Asset {
   type: string;
   body: string;
 }
 
-export interface Assets {
+/** The styles and the files that the server builds one time at the start. */
+interface Assets {
   /** The HTML for the `<head>` of the page: the stylesheet, the browser script, and the stylesheet for a browser with no script. */
   pageHead: string;
   /** The files of the page, by their path. */
