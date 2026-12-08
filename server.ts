@@ -1,10 +1,50 @@
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { readFile, statfs } from "node:fs/promises";
-import { createServer, type IncomingHttpHeaders } from "node:http";
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
+import { text } from "node:stream/consumers";
+import { parseArgs } from "node:util";
 
 // Listen on loopback by default, so a local run does not show the environment to the network. The Docker image sets HOST=0.0.0.0.
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 3000);
+
+const PASSWORD_ENV = "SYSDUMP_PASSWORD";
+
+// Plain HTTP sends the password as clear text, so the server refuses it unless this variable is "1".
+const allowsHttp = process.env.SYSDUMP_ALLOW_HTTP === "1";
+
+// A shorter password is too easy to guess, because the attempt limit holds only in one process.
+const MIN_PASSWORD_LENGTH = 12;
+
+// The page shows this text in place of the password and the session cookie.
+const REDACTED = "[redacted]";
+
+// Separates the keys of sysdump from other uses of the same password.
+const KEY_SALT = "sysdump-v1";
+
+const SIGN_IN_PATH = "/login";
+const SESSION_COOKIE = "sysdump_session";
+const SESSION_SECONDS = 3600;
+const MAX_SIGN_IN_BODY_BYTES = 4096;
+
+// One process accepts this many sign-in attempts from all clients in each window.
+const MAX_ATTEMPTS = 10;
+const ATTEMPT_WINDOW_MS = 60_000;
+
+const INCORRECT_MESSAGE = "The password is incorrect.";
+const LOCKED_MESSAGE = "Too many attempts. Try again in 1 minute.";
+
+const LOCAL_HOSTNAMES: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+// Each response gets these headers, so that no cache keeps a response and no other site can put the page in a frame.
+const SECURITY_HEADERS = {
+  "cache-control": "no-store",
+  "content-security-policy": "frame-ancestors 'none'",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "x-robots-tag": "noindex, nofollow",
+};
 
 const BRAND_CSS_URL = "https://vercel.com/geist/vercel-brand.css";
 const FONTS_CSS_URL = "https://fonts.googleapis.com/css2?family=Geist:wght@400..600&family=Geist+Mono:wght@400..600&display=block";
@@ -95,23 +135,78 @@ const PAGE_CSS = `/* Gives every table the same column split, so values line up 
   white-space: nowrap;
 }`;
 
-const REMOTE_HEAD = `<link rel="preconnect" href="https://fonts.googleapis.com">
+const SIGN_IN_CSS = `/* Puts the form in the center, because the form is the only object on the page. */
+.vbg-custom-sign-in {
+  align-content: center;
+  box-sizing: border-box;
+  display: grid;
+  justify-items: center;
+  min-height: 100dvh;
+  padding: var(--vbg-space-6);
+}
+
+.vbg-custom-sign-in-form {
+  display: grid;
+  gap: var(--vbg-space-6);
+  max-width: 20rem;
+  min-width: 0;
+  width: 100%;
+}
+
+.vbg-custom-sign-in-form > * {
+  margin: 0;
+}
+
+/* Keeps one line for the error message, so the message moves no content when it shows. */
+.vbg-custom-sign-in-status {
+  min-height: var(--vbg-leading-caption);
+}`;
+
+const REMOTE_LINKS = `<link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..600&family=Geist+Mono:wght@400..600&display=block" referrerpolicy="no-referrer">
-<link rel="stylesheet" href="https://vercel.com/geist/vercel-brand.css">
+<link rel="stylesheet" href="https://vercel.com/geist/vercel-brand.css">`;
+
+const REMOTE_HEAD = `${REMOTE_LINKS}
 <style>
 ${PAGE_CSS}
 </style>`;
+
+// Reads the password before the server takes requests, and removes it from the data that the page shows.
+const credentials = loadCredentials();
+
+// The count of the sign-in attempts in the current window.
+const attempts = { count: 0, windowStart: 0 };
 
 // Downloads the styles before the server takes requests. These constants must come first, because the top-level await runs at this line.
 const assets = await loadAssets();
 
 const server = createServer(async (request, response) => {
   const path = request.url?.split("?")[0] ?? "/";
+
+  Object.entries(SECURITY_HEADERS).forEach(([name, value]) => response.setHeader(name, value));
+
+  if (!hasSafeTransport(request)) {
+    response.writeHead(403, { "content-type": "text/plain" }).end("Use HTTPS or localhost\n");
+    return;
+  }
+
+  if (request.method === "POST" && path === SIGN_IN_PATH) {
+    await signIn(request, response);
+    return;
+  }
+
+  // Each other route and method needs a session, so that a client with no session learns nothing about the routes.
+  if (!hasSession(request.headers.cookie, Date.now())) {
+    sendSignInPage(response, { status: 401 });
+    return;
+  }
+
   const asset = assets.files.get(path);
 
   if (request.method === "GET" && asset) {
-    response.writeHead(200, { "content-type": asset.type, "cache-control": "public, max-age=86400" }).end(asset.body);
+    // Use "private", so that a shared cache does not serve the file to a client with no session.
+    response.writeHead(200, { "content-type": asset.type, "cache-control": "private, max-age=86400" }).end(asset.body);
     return;
   }
 
@@ -123,13 +218,7 @@ const server = createServer(async (request, response) => {
   try {
     const html = renderPage(request.headers, await collectSystemSnapshot());
 
-    response.writeHead(200, {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-      "x-robots-tag": "noindex, nofollow",
-      "x-content-type-options": "nosniff",
-    });
-    response.end(html);
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(html);
   } catch (error) {
     console.error(error);
     response.writeHead(500, { "content-type": "text/plain" }).end("Cannot collect the system data\n");
@@ -145,6 +234,376 @@ const stop = () => server.close(() => process.exit(0));
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
 
+// Password protection
+
+/** The keys that the server derives from the password. The server does not keep the password. */
+interface Credentials {
+  /** The server compares this key with the key of each sign-in attempt. */
+  verifier: Buffer;
+  /** Signs the session cookie. A new password gives a new key, so the old sessions stop. */
+  sessionKey: Buffer;
+}
+
+/** The options of `sendSignInPage`. */
+interface SendSignInPageOptions {
+  status: number;
+  message?: string;
+}
+
+/**
+ * Reads the password from the `--password` flag or from `SYSDUMP_PASSWORD`. The flag wins.
+ * Makes a random password and prints it one time if the two are not set.
+ * Stops the process if the arguments are not correct or the password is too short.
+ *
+ * @returns The keys that the server derives from the password.
+ *
+ * @example
+ * const credentials = loadCredentials();
+ */
+function loadCredentials(): Credentials {
+  const configured = readPasswordFlag() ?? process.env[PASSWORD_ENV];
+
+  if (configured === undefined) {
+    const generated = randomBytes(24).toString("base64url");
+
+    console.error(`No password is set, so sysdump made this password:\n\n  ${generated}\n`);
+    console.error(`Each start and each instance makes a different password. Set ${PASSWORD_ENV} on a platform that keeps logs or runs more than one instance.`);
+
+    return deriveCredentials(generated);
+  }
+
+  if (configured.length < MIN_PASSWORD_LENGTH) {
+    console.error(`The password must have ${MIN_PASSWORD_LENGTH} characters or more.`);
+    process.exit(1);
+  }
+
+  hidePassword(configured);
+
+  return deriveCredentials(configured);
+}
+
+/**
+ * Reads the value of the `--password` flag. Stops the process if the arguments are not correct.
+ * The error message of `parseArgs` can contain a part of the password, so this function prints a fixed message.
+ *
+ * @returns The flag value, or `undefined` if the flag is not set.
+ *
+ * @example
+ * const password = readPasswordFlag(); // "node server.ts --password example" gives "example"
+ */
+function readPasswordFlag(): string | undefined {
+  try {
+    return parseArgs({ options: { password: { type: "string" } } }).values.password;
+  } catch {
+    console.error("The arguments are not correct. Usage: node server.ts [--password <password>]");
+    process.exit(1);
+  }
+}
+
+/**
+ * Replaces the password in the environment and in the arguments of this process, because the page shows them.
+ * Other tools can copy the arguments into the environment, so this function examines each value.
+ *
+ * @param password The configured password.
+ * @returns Nothing.
+ *
+ * @example
+ * hidePassword("example-password"); // process.argv now holds "--password", "[redacted]"
+ */
+function hidePassword(password: string): void {
+  if (process.env[PASSWORD_ENV] !== undefined) {
+    process.env[PASSWORD_ENV] = REDACTED;
+  }
+
+  Object.entries(process.env).forEach(([name, value]) => {
+    if (value?.includes(password)) {
+      process.env[name] = value.replaceAll(password, REDACTED);
+    }
+  });
+
+  [process.argv, process.execArgv].forEach((list) => {
+    list.forEach((argument, index) => {
+      list[index] = argument.replaceAll(password, REDACTED);
+    });
+  });
+}
+
+/**
+ * Derives the keys from a password with scrypt, so that a guess costs much CPU time and memory.
+ *
+ * @param password The password.
+ * @returns The key for the password check and the key for the session cookie.
+ *
+ * @example
+ * const { verifier } = deriveCredentials("example-password");
+ */
+function deriveCredentials(password: string): Credentials {
+  const key = scryptSync(password, KEY_SALT, 64);
+
+  return { verifier: key.subarray(0, 32), sessionKey: key.subarray(32) };
+}
+
+/**
+ * Handles the sign-in form. Sets the session cookie and sends the client to the page if the password is correct.
+ *
+ * @param request The POST request of the sign-in form.
+ * @param response The response.
+ * @returns A promise that resolves after the response ends.
+ *
+ * @example
+ * await signIn(request, response);
+ */
+async function signIn(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  // If a browser says that a different site sent the form, refuse the request, because
+  // a different site must not use the browser of a user to try passwords.
+  const fetchSite = request.headers["sec-fetch-site"];
+  const isFromOtherSite = fetchSite !== undefined && fetchSite !== "same-origin";
+
+  if (isFromOtherSite) {
+    response.writeHead(403, { "content-type": "text/plain" }).end("Forbidden\n");
+    return;
+  }
+
+  // If the body has no length or is too large, refuse the request, because the server must not buffer a body with no limit.
+  const hasSmallBody = Number(request.headers["content-length"]) <= MAX_SIGN_IN_BODY_BYTES;
+
+  if (!hasSmallBody) {
+    response.writeHead(413, { "content-type": "text/plain", connection: "close" }).end("The request is too large\n");
+    return;
+  }
+
+  const now = Date.now();
+
+  if (!takeAttempt(now)) {
+    response.setHeader("retry-after", Math.ceil((attempts.windowStart + ATTEMPT_WINDOW_MS - now) / 1000));
+    sendSignInPage(response, { status: 429, message: LOCKED_MESSAGE });
+    return;
+  }
+
+  const password = new URLSearchParams(await text(request)).get("password") ?? "";
+
+  if (!isCorrectPassword(password)) {
+    sendSignInPage(response, { status: 401, message: INCORRECT_MESSAGE });
+    return;
+  }
+
+  response.writeHead(303, { location: "/", "set-cookie": createSessionCookie(request, now) }).end();
+}
+
+/**
+ * Counts one sign-in attempt. The count includes correct passwords and comes before the password check,
+ * so that many requests at the same time cannot get more checks than the limit.
+ *
+ * @param now The current time in milliseconds.
+ * @returns `true` if the attempt is in the limit of the current window.
+ *
+ * @example
+ * if (!takeAttempt(Date.now())) {
+ *   // Send status 429.
+ * }
+ */
+function takeAttempt(now: number): boolean {
+  const isNewWindow = now - attempts.windowStart >= ATTEMPT_WINDOW_MS;
+
+  if (isNewWindow) {
+    attempts.windowStart = now;
+    attempts.count = 0;
+  }
+
+  attempts.count += 1;
+
+  return attempts.count <= MAX_ATTEMPTS;
+}
+
+/**
+ * Compares a password with the configured password in constant time.
+ *
+ * @param password The password from the sign-in form.
+ * @returns `true` if the password is correct.
+ *
+ * @example
+ * isCorrectPassword("a wrong password"); // false
+ */
+function isCorrectPassword(password: string): boolean {
+  return timingSafeEqual(deriveCredentials(password).verifier, credentials.verifier);
+}
+
+/**
+ * Signs the expiry time of a session with the session key.
+ *
+ * @param expiresAt The expiry time in milliseconds, as the cookie holds it.
+ * @returns The signature in base64url.
+ *
+ * @example
+ * const signature = signSession("1765152000000");
+ */
+function signSession(expiresAt: string): string {
+  return createHmac("sha256", credentials.sessionKey).update(expiresAt).digest("base64url");
+}
+
+/**
+ * Builds the `Set-Cookie` value for a new session. JavaScript cannot read the cookie, and a different site cannot send it.
+ *
+ * @param request The sign-in request.
+ * @param now The current time in milliseconds.
+ * @returns The `Set-Cookie` header value.
+ *
+ * @example
+ * response.setHeader("set-cookie", createSessionCookie(request, Date.now()));
+ */
+function createSessionCookie(request: IncomingMessage, now: number): string {
+  const expiresAt = String(now + SESSION_SECONDS * 1000);
+  const attributes = [`${SESSION_COOKIE}=${expiresAt}.${signSession(expiresAt)}`, "HttpOnly", "SameSite=Strict", "Path=/", `Max-Age=${SESSION_SECONDS}`];
+
+  // Safari refuses a Secure cookie on http://localhost, so only an HTTPS request gets the Secure attribute.
+  if (getForwardedProto(request) === "https") {
+    attributes.push("Secure");
+  }
+
+  return attributes.join("; ");
+}
+
+/**
+ * Examines the session cookie of a request.
+ *
+ * @param cookieHeader The `Cookie` request header.
+ * @param now The current time in milliseconds.
+ * @returns `true` if the cookie has a correct signature and the session has not expired.
+ *
+ * @example
+ * hasSession("sysdump_session=1765152000000.c2lnbmF0dXJl", Date.now()); // false
+ */
+function hasSession(cookieHeader: string | undefined, now: number): boolean {
+  if (!cookieHeader) {
+    return false;
+  }
+
+  const prefix = `${SESSION_COOKIE}=`;
+  const cookie = cookieHeader.split(";").map((part) => part.trim()).find((part) => part.startsWith(prefix));
+
+  if (!cookie) {
+    return false;
+  }
+
+  const [expiresAt = "", signature = ""] = cookie.slice(prefix.length).split(".");
+  const given = Buffer.from(signature);
+  const expected = Buffer.from(signSession(expiresAt));
+  const hasCorrectSignature = given.length === expected.length && timingSafeEqual(given, expected);
+
+  return hasCorrectSignature && Number(expiresAt) > now;
+}
+
+/**
+ * Replaces the session cookie in a header value, because a screenshot of the page must not give a session to its reader.
+ *
+ * @param value A request header value.
+ * @returns The value with no session token.
+ *
+ * @example
+ * hideSessionCookie("theme=dark; sysdump_session=1765152000000.c2ln"); // "theme=dark; sysdump_session=[redacted]"
+ */
+function hideSessionCookie(value: string): string {
+  return value.replace(new RegExp(`${SESSION_COOKIE}=[^;]*`, "g"), `${SESSION_COOKIE}=${REDACTED}`);
+}
+
+/**
+ * Returns the protocol that the client used, as the proxy in front of the server reports it.
+ *
+ * @param request The request.
+ * @returns `https`, `http`, or an empty string if no proxy set the `x-forwarded-proto` header.
+ *
+ * @example
+ * getForwardedProto(request); // "https" on a platform that ends TLS at its proxy
+ */
+function getForwardedProto(request: IncomingMessage): string {
+  const [first = ""] = String(request.headers["x-forwarded-proto"] ?? "").split(",");
+
+  return first.trim().toLowerCase();
+}
+
+/**
+ * Examines if a request can carry the password. HTTPS is safe. Plain HTTP is safe only on the local computer.
+ *
+ * @param request The request.
+ * @returns `true` if the request came through HTTPS, came to a localhost name, or `SYSDUMP_ALLOW_HTTP` is `1`.
+ *
+ * @example
+ * if (!hasSafeTransport(request)) {
+ *   // Send status 403.
+ * }
+ */
+function hasSafeTransport(request: IncomingMessage): boolean {
+  if (allowsHttp) {
+    return true;
+  }
+
+  const forwardedProto = getForwardedProto(request);
+
+  if (forwardedProto) {
+    return forwardedProto === "https";
+  }
+
+  const hostUrl = `http://${request.headers.host}`;
+
+  return URL.canParse(hostUrl) && LOCAL_HOSTNAMES.has(new URL(hostUrl).hostname);
+}
+
+/**
+ * Sends the sign-in page. The page holds no data about the host.
+ *
+ * @param response The response.
+ * @param options The status code, and the error message if the last attempt failed.
+ * @returns Nothing.
+ *
+ * @example
+ * sendSignInPage(response, { status: 401 });
+ */
+function sendSignInPage(response: ServerResponse, { status, message }: SendSignInPageOptions): void {
+  const headers = { "content-type": "text/html; charset=utf-8", "content-security-policy": assets.signIn.csp };
+
+  response.writeHead(status, headers).end(renderSignInPage(message));
+}
+
+/**
+ * Renders the sign-in page. The error line is always in the page, so the form has the same position with and without a message.
+ *
+ * @param message The error message, or `undefined` for the first view.
+ * @returns The HTML document.
+ *
+ * @example
+ * const html = renderSignInPage("The password is incorrect.");
+ */
+function renderSignInPage(message?: string): string {
+  const invalid = message ? ` aria-invalid="true"` : "";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>Sign in</title>
+${assets.signIn.head}
+</head>
+<body class="vbg-report">
+<main class="vbg-custom-sign-in">
+<form method="post" action="${SIGN_IN_PATH}" class="vbg-custom-sign-in-form">
+<h1 class="vbg-heading-24">Sign in</h1>
+<input type="text" name="username" autocomplete="username" value="sysdump" hidden>
+<div class="vbg-field">
+<label class="vbg-label" for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required autofocus aria-describedby="sign-in-error"${invalid}>
+<div class="vbg-custom-sign-in-status"><p id="sign-in-error" class="vbg-error" role="alert">${escapeHtml(message ?? "")}</p></div>
+</div>
+<button class="vbg-button" type="submit" data-variant="primary">Sign in</button>
+</form>
+</main>
+</body>
+</html>
+`;
+}
+
 // Styles and fonts
 
 interface Asset {
@@ -155,6 +614,13 @@ interface Asset {
 interface Assets {
   head: string;
   files: Map<string, Asset>;
+  signIn: SignInAssets;
+}
+
+/** The styles of the sign-in page. The page cannot use `files`, because each file needs a session. */
+interface SignInAssets {
+  head: string;
+  csp: string;
 }
 
 /**
@@ -176,12 +642,48 @@ async function loadAssets(): Promise<Assets> {
 
     const preloads = fonts.map((font) => `<link rel="preload" href="${font.path}" as="font" type="font/woff2" crossorigin>`);
 
-    return { head: [...preloads, `<link rel="stylesheet" href="/style.css">`].join("\n"), files };
+    // The sign-in page holds its styles and its font inline, so a client with no session makes no other request.
+    const sans = fonts.find((font) => font.face.includes("'Geist'"));
+    const sansFace = sans ? sans.face.replace(sans.path, `data:font/woff2;base64,${sans.body.toString("base64")}`) : "";
+    const signInCss = [sansFace, brandCss, SIGN_IN_CSS].join("\n");
+    const signIn = { head: `<style>${signInCss}</style>`, csp: buildSignInCsp(hashStyle(signInCss), "data:") };
+
+    return { head: [...preloads, `<link rel="stylesheet" href="/style.css">`].join("\n"), files, signIn };
   } catch (error) {
     console.warn(`Cannot download the styles, so the page links to the remote files: ${String(error)}`);
 
-    return { head: REMOTE_HEAD, files: new Map() };
+    const head = `${REMOTE_LINKS}\n<style>${SIGN_IN_CSS}</style>`;
+    const csp = buildSignInCsp(`https://vercel.com https://fonts.googleapis.com ${hashStyle(SIGN_IN_CSS)}`, "https://fonts.gstatic.com");
+
+    return { head: REMOTE_HEAD, files: new Map(), signIn: { head, csp } };
   }
+}
+
+/**
+ * Builds the content security policy of the sign-in page. The policy permits no script, and no source that the page does not use.
+ *
+ * @param styleSources The permitted style sources.
+ * @param fontSources The permitted font sources.
+ * @returns The `Content-Security-Policy` header value.
+ *
+ * @example
+ * const csp = buildSignInCsp(hashStyle(css), "data:");
+ */
+function buildSignInCsp(styleSources: string, fontSources: string): string {
+  return `default-src 'none'; style-src ${styleSources}; font-src ${fontSources}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
+}
+
+/**
+ * Hashes the content of an inline `<style>` element, so the policy permits only this content.
+ *
+ * @param css The exact text between the `<style>` tags.
+ * @returns The hash source for a `style-src` directive.
+ *
+ * @example
+ * hashStyle("body { margin: 0 }"); // "'sha256-...'"
+ */
+function hashStyle(css: string): string {
+  return `'sha256-${createHash("sha256").update(css).digest("base64")}'`;
 }
 
 async function downloadFontFace(face: string): Promise<{ path: string; face: string; body: Buffer }> {
@@ -232,7 +734,7 @@ async function fetchText(url: string, userAgent?: string): Promise<string> {
  */
 function renderPage(headers: IncomingHttpHeaders, snapshot: SystemSnapshot): string {
   const headerRows: Row[] = Object.entries(headers)
-    .map(([label, value]) => ({ label, value: Array.isArray(value) ? value.join(", ") : (value ?? "") }))
+    .map(([label, value]) => ({ label, value: hideSessionCookie(Array.isArray(value) ? value.join(", ") : (value ?? "")) }))
     .sort((a, b) => a.label.localeCompare(b.label));
 
   const osName = findRow(snapshot.os, ["PRETTY_NAME", "ProductName"]);
@@ -411,7 +913,7 @@ interface SystemSnapshot {
 
 /**
  * Collects the host, process, and environment data for the current request.
- * The environment values are not redacted.
+ * The environment values are not redacted, but `hidePassword` removed the password of the page at the start.
  *
  * @returns The system snapshot.
  *
