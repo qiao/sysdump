@@ -685,6 +685,14 @@ describe("the page", () => {
     assert.ok(redacted.body.includes('data-view="redacted"'));
   });
 
+  test("an Upgrade header for a different protocol gives the page", async () => {
+    // `curl --http2` sends these headers with a request on plain HTTP.
+    const response = await send(server, { headers: { cookie, connection: "Upgrade, HTTP2-Settings", upgrade: "h2c", "http2-settings": "AAMAAABkAAQAoAAAAAIAAAAA" } });
+
+    assert.equal(response.status, 200);
+    assert.ok(String(response.headers["content-type"]).startsWith("text/html"));
+  });
+
   test("a filter text with HTML shows as text", async () => {
     const response = await send(server, { path: `/?q=${encodeURIComponent('"><script>alert(1)</script>')}`, headers: { cookie } });
 

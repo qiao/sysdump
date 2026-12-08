@@ -1183,7 +1183,11 @@ const probes = { count: 0, windowStart: 0, active: 0 };
 // Downloads the styles before the server takes requests. These constants must come first, because the top-level await runs at this line.
 const assets = await loadAssets();
 
-const server = createServer(async (request, response) => {
+// If a request has an `Upgrade` header for a path that is not the WebSocket probe, answer it as a request with no `Upgrade` header,
+// because a client such as `curl --http2` sends `Upgrade: h2c` with a request for the page. Node.js 24.9 and later read this option.
+const isWebSocketPath = (request: IncomingMessage) => new URL(request.url ?? "/", "http://localhost").pathname === WEBSOCKET_PATH;
+
+const server = createServer({ shouldUpgradeCallback: isWebSocketPath }, async (request, response) => {
   const url = new URL(request.url ?? "/", "http://localhost");
   const path = url.pathname;
 
